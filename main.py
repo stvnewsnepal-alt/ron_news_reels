@@ -1,4 +1,4 @@
-import os, json, random, asyncio, glob, time, urllib.parse
+import os, json, random, asyncio, time, urllib.parse
 import requests, edge_tts
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 import numpy as np
@@ -7,10 +7,11 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
-W, H = 720, 1280          # vertical Shorts size
+W, H = 720, 1280
 VOICE = "ne-NP-HemkalaNeural"   # male: ne-NP-SagarNeural
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 GREEN = (34, 197, 94)
+FONT_PATH = "Mukta-Bold.ttf"
 
 TOPICS = [
     "a poor student who failed but never gave up",
@@ -22,9 +23,6 @@ TOPICS = [
     "a village boy who became successful in the city",
     "a lesson about time, patience and discipline",
 ]
-
-FONT_PATH = (glob.glob("/usr/share/fonts/**/Mukta-ExtraBold.ttf", recursive=True)
-             + glob.glob("/usr/share/fonts/**/Mukta-Bold.ttf", recursive=True))[0]
 
 
 def make_story():
@@ -122,8 +120,10 @@ def upload(path, title, desc):
         scopes=["https://www.googleapis.com/auth/youtube.upload"])
     yt = build("youtube", "v3", credentials=creds)
     body = {
-        "snippet": {"title": (title[:90] + " #Shorts"), "description": desc + "\n\n#Shorts #Nepali",
-                    "tags": ["Shorts", "Nepali", "Story", "Motivation"], "categoryId": "22"},
+        "snippet": {"title": (title[:90] + " #Shorts"),
+                    "description": desc + "\n\n#Shorts #Nepali",
+                    "tags": ["Shorts", "Nepali", "Story", "Motivation"],
+                    "categoryId": "22"},
         "status": {"privacyStatus": os.environ.get("PRIVACY", "private"),
                    "selfDeclaredMadeForKids": False,
                    "containsSyntheticMedia": True},
