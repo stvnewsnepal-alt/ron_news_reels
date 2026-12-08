@@ -35,7 +35,7 @@ def make_story():
     topic = random.choice(TOPICS)
     prompt = (
         f"Write a short emotional story in NEPALI (Devanagari script) about: {topic}. "
-        "Total narration 140-150 words, split into exactly 8 scenes. "
+        "Total narration 95-105 words, split into exactly 8 scenes. "
         "First scene must be a strong hook. Simple spoken Nepali. "
         'Return ONLY JSON: {"title":"Nepali title",'
         '"character":"English one-line description of the main character (age, hair, clothes)",'
