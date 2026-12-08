@@ -1,4 +1,4 @@
-import os, json, random, asyncio, time, urllib.parse
+import os, json, random, asyncio, time, subprocess, urllib.parse
 import requests, edge_tts
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 import numpy as np
@@ -79,6 +79,11 @@ async def make_voice(text, path):
     await edge_tts.Communicate(text, VOICE, rate="-5%").save(path)
 
 
+def to_wav(mp3, wav):
+    subprocess.run(["ffmpeg", "-y", "-i", mp3, "-ar", "44100", "-ac", "2", wav],
+                   check=True, capture_output=True)
+
+
 def caption_img(chunk, active):
     size = 64
     while True:
@@ -104,14 +109,16 @@ def caption_img(chunk, active):
     return np.array(img)
 
 
-def scene_clip(text, img_path, audio_path):
-    audio = AudioFileClip(audio_path)
-    dur = audio.duration + 0.25
+def scene_clip(text, img_path, wav_path):
+    audio = AudioFileClip(wav_path)
+    adur = audio.duration
+    dur = adur - 0.05          # thoda chhoto, audio ko ant nabhetne
+    audio = audio.subclip(0, dur)
     bg = (ImageClip(img_path).set_duration(dur)
           .resize(lambda t: 1 + 0.07 * t / dur).set_position("center"))
     words = text.split()
     weights = [len(w) + 1 for w in words]
-    scale = audio.duration / sum(weights)
+    scale = dur / sum(weights)
     layers, t = [bg], 0.0
     for idx, w in enumerate(words):
         wd = weights[idx] * scale
@@ -151,9 +158,10 @@ def main():
     clips = []
     for i, sc in enumerate(story["scenes"]):
         img = get_image(sc["image"], f"scene{i}.jpg")
-        aud = f"scene{i}.mp3"
-        asyncio.run(make_voice(sc["text"], aud))
-        clips.append(scene_clip(sc["text"], img, aud))
+        mp3, wav = f"scene{i}.mp3", f"scene{i}.wav"
+        asyncio.run(make_voice(sc["text"], mp3))
+        to_wav(mp3, wav)
+        clips.append(scene_clip(sc["text"], img, wav))
     final = concatenate_videoclips(clips, method="compose")
     final.write_videofile("out.mp4", fps=24, codec="libx264", audio_codec="aac",
                           preset="veryfast", threads=2)
