@@ -9,7 +9,8 @@ from googleapiclient.http import MediaFileUpload
 
 W, H = 720, 1280
 VOICE = "ne-NP-HemkalaNeural"   # male: ne-NP-SagarNeural
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODELS = [os.environ.get("GEMINI_MODEL", "gemini-3.6-flash"),
+                 "gemini-3.7-flash", "gemini-3.5-flash"]
 GREEN = (34, 197, 94)
 FONT_PATH = "Mukta-Bold.ttf"
 
@@ -34,14 +35,25 @@ def make_story():
         'Return ONLY JSON: {"title":"Nepali title","scenes":[{"text":"Nepali narration",'
         '"image":"English image prompt, cinematic, emotional, vertical, detailed"}]}'
     )
-    url = (f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}"
-           f":generateContent?key={os.environ['GEMINI_API_KEY']}")
-    r = requests.post(url, json={
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"responseMimeType": "application/json"}}, timeout=120)
-    r.raise_for_status()
-    txt = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-    return json.loads(txt)
+    last_err = None
+    for model in GEMINI_MODELS:
+        url = (f"https://generativelanguage.googleapis.com/v1beta/models/{model}"
+               f":generateContent?key={os.environ['GEMINI_API_KEY']}")
+        try:
+            r = requests.post(url, json={
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"responseMimeType": "application/json"}}, timeout=120)
+            if r.status_code == 404:
+                print("model not found:", model)
+                continue
+            r.raise_for_status()
+            txt = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+            print("story model:", model)
+            return json.loads(txt)
+        except Exception as e:
+            last_err = e
+            print("gemini error:", model, e)
+    raise RuntimeError(f"Gemini failed: {last_err}")
 
 
 def get_image(prompt, path):
