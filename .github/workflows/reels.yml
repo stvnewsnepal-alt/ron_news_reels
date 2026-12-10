@@ -1,13 +1,18 @@
-name: Daily Reels
+name: reels
+
 on:
   schedule:
-    - cron: "15 1 * * *"   # 7:00 AM Nepal
-    - cron: "15 13 * * *"  # 7:00 PM Nepal
+    - cron: "15 1 * * *"    # 7:00 AM Nepal
+    - cron: "15 13 * * *"   # 7:00 PM Nepal
   workflow_dispatch:
+
+permissions:
+  contents: write
+
 jobs:
-  run:
+  make:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -18,7 +23,15 @@ jobs:
       - run: python main.py
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
-          PRIVACY: private
+          YT_PRIVACY: public
+      - name: save used news
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add used.json || true
+          git commit -m "update used news" || echo "nothing to commit"
+          git push
