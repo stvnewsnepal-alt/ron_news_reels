@@ -1,9 +1,7 @@
-
 requests
+feedparser
+Pillow
 edge-tts
-Pillow==9.5.0
-numpy==1.26.4
-moviepy==1.0.3
-google-auth
 google-api-python-client
-imageio-ffmpeg
+google-auth
+google-auth-httplib2
