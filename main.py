@@ -1,838 +1,253 @@
-import os
-import re
-import json
-import random
-import asyncio
-import time
-import subprocess
-import urllib.parse
-import shutil
-from pathlib import Path
-
+import os, io, re, json, random, asyncio, subprocess, html
 import requests
-import edge_tts
-import numpy as np
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
-from PIL import (
-    Image, ImageDraw, ImageFont, ImageOps, ImageEnhance,
-    ImageFilter
-)
+W, H, FPS = 720, 1280, 30
+FONT = "Mukta-Bold.ttf"
+VOICE = os.getenv("TTS_VOICE", "ne-NP-HemkalaNeural")   # ya ne-NP-SagarNeural
+MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+PRIVACY = os.getenv("YT_PRIVACY", "public")              # test garda "private"
+FEEDS = ["https://www.onlinekhabar.com/feed", "https://www.setopati.com/feed"]
+USED_FILE = "used.json"
 
-from moviepy.editor import (
-    ImageClip,
-    AudioFileClip,
-    CompositeVideoClip,
-    CompositeAudioClip
-)
+BG_TOP, BG_BOT = (5, 7, 18), (13, 15, 36)
+ACCENT, WHITE, DIM = (124, 131, 255), (245, 246, 252), (90, 95, 128)
+UA = {"User-Agent": "Mozilla/5.0"}
 
-# =====================================================
-# RON NEWS REELS - NEPALI STORY SHORTS
-# =====================================================
 
-W, H, FPS = 1080, 1920, 30
+# ---------- helpers ----------
+def run(cmd):
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-OUTPUT = "out.mp4"
-GAP = 0.35
-TRANSITION = 0.40
+def dur(path):
+    o = subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                 "-of", "default=nw=1:nk=1", path])
+    return float(o.strip())
 
-VOICE = os.environ.get(
-    "NEPALI_VOICE",
-    "ne-NP-HemkalaNeural"
-)
+def font(sz):
+    return ImageFont.truetype(FONT, sz, layout_engine=ImageFont.Layout.RAQM)
 
-VOICE_RATE = "-5%"
-
-FONT_CANDIDATES = [
-    "Mukta-Bold.ttf",
-    "NotoSansDevanagari-Bold.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
-]
-
-GREEN = (60, 213, 85)
-BAND = 300
-
-STYLE = (
-    "cinematic 3D animated movie style, "
-    "highly detailed, expressive characters, "
-    "beautiful environment, realistic lighting, "
-    "professional color grading, vertical 9:16 composition, "
-    "no text, no watermark"
-)
-
-GEMINI_MODELS = [
-    os.environ.get("GEMINI_MODEL", "gemini-3.8-flash"),
-    "gemini-3.5-flash-lite"
-]
-
-TOPICS = [
-    "a poor student who failed but never gave up",
-    "a mother who sacrificed everything for her child",
-    "a farmer whose hard work finally paid off",
-    "a young man who lost everything and started again",
-    "a teacher who changed one student's life",
-    "a friend who helped in the darkest time",
-    "a village boy who became successful in the city",
-    "a lesson about time, patience and discipline",
-    "a poor family that found happiness through kindness",
-    "a hardworking girl who achieved her dream"
-]
-
-API_KEY = os.environ.get("GEMINI_API_KEY", "")
-
-
-# =====================================================
-# FONTS
-# =====================================================
-
-def get_font(size):
-    for path in FONT_CANDIDATES:
-        if os.path.exists(path):
-            try:
-                # RAQM helps render joined Devanagari characters correctly.
-                layout = getattr(ImageFont, "Layout", None)
-                if layout and hasattr(layout, "RAQM"):
-                    return ImageFont.truetype(
-                        path, size, layout_engine=layout.RAQM
-                    )
-                return ImageFont.truetype(path, size)
-            except Exception:
-                pass
-
-    raise RuntimeError(
-        "Nepali font not found. Install fonts-noto-core "
-        "or add Mukta-Bold.ttf to the repository."
-    )
-
-
-# =====================================================
-# GEMINI STORY GENERATION
-# =====================================================
-
-def extract_json(text):
-    text = text.strip()
-    text = re.sub(
-        r"^```(?:json)?\s*",
-        "",
-        text,
-        flags=re.I
-    )
-    text = re.sub(r"\s*```$", "", text)
-
-    start = text.find("{")
-    end = text.rfind("}")
-
-    if start < 0 or end < 0:
-        raise ValueError("Gemini did not return JSON")
-
-    return json.loads(text[start:end + 1])
-
-
-def validate_story(data):
-    if not isinstance(data, dict):
-        raise ValueError("Invalid story format")
-
-    if not data.get("title"):
-        raise ValueError("Story title missing")
-
-    scenes = data.get("scenes")
-
-    if not isinstance(scenes, list) or len(scenes) != 8:
-        raise ValueError("Story must contain exactly 8 scenes")
-
-    for scene in scenes:
-        if not scene.get("text"):
-            raise ValueError("Scene narration missing")
-        if not scene.get("image"):
-            raise ValueError("Scene image prompt missing")
-
-    return data
-
-
-def make_story():
-    if not API_KEY:
-        raise RuntimeError(
-            "GEMINI_API_KEY is missing in GitHub Secrets"
-        )
-
-    topic = random.choice(TOPICS)
-
-    prompt = f"""
-Create an emotional and engaging Nepali motivational story.
-
-TOPIC: {topic}
-
-IMPORTANT RULES:
-1. Write in natural spoken Nepali.
-2. Use Devanagari script.
-3. Total narration must be approximately 95-105 Nepali words.
-4. Divide the story into exactly 8 scenes.
-5. First scene must have a powerful hook.
-6. Maintain the same main character throughout.
-7. Give the story an emotional ending and a meaningful lesson.
-8. Image prompts must be written in English.
-9. Character appearance must remain consistent in all scenes.
-
-Return ONLY valid JSON in this format:
-{{
-  "title": "नेपाली शीर्षक",
-  "character": "English description of main character",
-  "scenes": [
-    {{
-      "text": "नेपाली narration",
-      "image": "Detailed English cinematic image description"
-    }}
-  ]
-}}
-"""
-
-    last_error = None
-
-    for model in GEMINI_MODELS:
-        url = (
-            "https://generativelanguage.googleapis.com/"
-            f"v1beta/models/{model}:generateContent"
-        )
-
-        try:
-            response = requests.post(
-                url,
-                params={"key": API_KEY},
-                json={
-                    "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {
-                        "temperature": 0.85,
-                        "responseMimeType": "application/json"
-                    }
-                },
-                timeout=120
-            )
-
-            if response.status_code in (404, 429, 503):
-                print(
-                    "Gemini model unavailable or busy:",
-                    model,
-                    response.status_code
-                )
-                last_error = response.text[:500]
-                continue
-
-            response.raise_for_status()
-            result = response.json()
-            candidates = result.get("candidates", [])
-
-            if not candidates:
-                raise ValueError("Gemini returned no candidates")
-
-            parts = candidates[0]["content"]["parts"]
-            text = "".join(p.get("text", "") for p in parts)
-            story = validate_story(extract_json(text))
-
-            print("Story generated using:", model)
-            return story
-
-        except Exception as error:
-            last_error = str(error)
-            print("Gemini error:", model, last_error[:300])
-
-    raise RuntimeError(
-        f"All Gemini models failed: {last_error}"
-    )
-
-
-# =====================================================
-# IMAGE GENERATION WITH OFFLINE FALLBACK
-# =====================================================
-
-def make_fallback_image(path, previous_image=None, seed=1):
-    """
-    Never stop the whole video just because the image provider fails.
-    If a previous scene image exists, reuse it with a different crop/tone.
-    Otherwise create a local cinematic background with Pillow.
-    """
-    random.seed(seed)
-
-    if previous_image and os.path.exists(previous_image):
-        try:
-            img = Image.open(previous_image).convert("RGB")
-            img = ImageOps.fit(
-                img,
-                (W, H),
-                method=Image.Resampling.LANCZOS,
-                centering=(
-                    random.uniform(0.35, 0.65),
-                    random.uniform(0.35, 0.65)
-                )
-            )
-            img = ImageEnhance.Brightness(img).enhance(
-                random.uniform(0.78, 1.12)
-            )
-            img = ImageEnhance.Color(img).enhance(
-                random.uniform(0.75, 1.20)
-            )
-            img = img.filter(ImageFilter.GaussianBlur(radius=0.4))
-            img.save(path, "JPEG", quality=90)
-            print(
-                "WARNING: Image service failed. "
-                "Using a variation of the previous scene image:",
-                path
-            )
-            return path
-        except Exception as error:
-            print("Previous-image fallback failed:", str(error)[:150])
-
-    # Local-only fallback: a cinematic sky and landscape.
-    top = tuple(random.choice([
-        (18, 27, 62), (28, 35, 75), (42, 28, 64), (14, 48, 67)
-    ]))
-    bottom = tuple(random.choice([
-        (214, 105, 61), (160, 83, 70), (74, 93, 105), (95, 70, 93)
-    ]))
-
-    img = Image.new("RGB", (W, H))
-    draw = ImageDraw.Draw(img)
-
-    for y in range(H):
-        ratio = y / max(1, H - 1)
-        color = tuple(
-            int(top[i] * (1 - ratio) + bottom[i] * ratio)
-            for i in range(3)
-        )
-        draw.line((0, y, W, y), fill=color)
-
-    # Sun / moon glow.
-    cx = random.randint(W // 3, 2 * W // 3)
-    cy = random.randint(H // 3, H // 2)
-    radius = random.randint(100, 190)
-    draw.ellipse(
-        (cx-radius, cy-radius, cx+radius, cy+radius),
-        fill=(245, 183, 112)
-    )
-
-    # Distant hills and foreground silhouettes.
-    draw.polygon(
-        [(0, int(H*0.64)), (int(W*0.25), int(H*0.48)),
-         (int(W*0.48), int(H*0.66)), (int(W*0.72), int(H*0.50)),
-         (W, int(H*0.65)), (W, H), (0, H)],
-        fill=(37, 43, 57)
-    )
-    draw.polygon(
-        [(0, int(H*0.78)), (int(W*0.30), int(H*0.67)),
-         (int(W*0.58), int(H*0.80)), (int(W*0.82), int(H*0.68)),
-         (W, int(H*0.76)), (W, H), (0, H)],
-        fill=(17, 25, 36)
-    )
-
-    img = img.filter(ImageFilter.GaussianBlur(radius=1.2))
-    img.save(path, "JPEG", quality=90)
-    print(
-        "WARNING: Image service unavailable. "
-        "Created a local fallback background:",
-        path
-    )
-    return path
-
-
-def get_image(prompt, path, previous_image=None):
-    full_prompt = f"{prompt}. {STYLE}"
-
-    encoded = urllib.parse.quote(full_prompt, safe="")
-    base_url = "https://image.pollinations.ai/prompt/" + encoded
-
-    # Vary seeds and cache-busting values between retries.
-    for attempt in range(1, 7):
-        seed = random.randint(1, 999999)
-        params = {
-            "width": W,
-            "height": H,
-            "nologo": "true",
-            "seed": seed
-        }
-
-        try:
-            print(f"Image request attempt {attempt}/6")
-
-            response = requests.get(
-                base_url,
-                params=params,
-                headers={
-                    "User-Agent": "Mozilla/5.0 (compatible; RonNewsReels/1.0)",
-                    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
-                },
-                timeout=(30, 180)
-            )
-
-            content_type = response.headers.get(
-                "content-type", ""
-            ).lower()
-
-            if response.status_code == 200 and "image" in content_type:
-                temp_path = path + ".download"
-
-                with open(temp_path, "wb") as file:
-                    file.write(response.content)
-
-                try:
-                    img = Image.open(temp_path).convert("RGB")
-                    img = ImageOps.fit(
-                        img,
-                        (W, H),
-                        method=Image.Resampling.LANCZOS
-                    )
-                    img = ImageEnhance.Contrast(img).enhance(1.08)
-                    img = ImageEnhance.Color(img).enhance(1.10)
-                    img.save(path, "JPEG", quality=92)
-                    os.remove(temp_path)
-
-                    print("Image generated:", path)
-                    return path
-
-                except Exception:
-                    if os.path.exists(temp_path):
-                        os.remove(temp_path)
-                    raise
-
-            print(
-                "Image service response:",
-                response.status_code,
-                content_type,
-                response.text[:120] if "text" in content_type else ""
-            )
-
-        except Exception as error:
-            print(
-                "Image retry",
-                attempt,
-                str(error)[:180]
-            )
-
-        if attempt < 6:
-            time.sleep(min(8 * attempt, 30))
-
-    # IMPORTANT: do not raise an error here; continue video creation.
-    return make_fallback_image(
-        path,
-        previous_image=previous_image,
-        seed=random.randint(1, 999999)
-    )
-
-
-# =====================================================
-# NEPALI AI VOICE
-# =====================================================
-
-async def make_voice(text, path):
+def load_used():
     try:
-        await edge_tts.Communicate(
-            text,
-            VOICE,
-            rate=VOICE_RATE
-        ).save(path)
-    except Exception as error:
-        print("Primary voice failed:", str(error)[:150])
-        print("Trying Sagar voice.")
-        await edge_tts.Communicate(
-            text,
-            "ne-NP-SagarNeural",
-            rate=VOICE_RATE
-        ).save(path)
+        return json.load(open(USED_FILE, encoding="utf-8"))
+    except Exception:
+        return []
+
+def make_bg():
+    from PIL import ImageChops
+    bg = Image.new("RGB", (W, H))
+    d = ImageDraw.Draw(bg)
+    for y in range(H):
+        t = y / H
+        d.line([(0, y), (W, y)], fill=tuple(int(BG_TOP[i] + (BG_BOT[i] - BG_TOP[i]) * t) for i in range(3)))
+    glow = Image.new("RGB", (W, H), (0, 0, 0))
+    ImageDraw.Draw(glow).ellipse((80, 420, 640, 900), fill=(24, 28, 80))
+    glow = glow.filter(ImageFilter.GaussianBlur(120))
+    return ImageChops.add(bg, glow)
 
 
-def to_wav(mp3, wav):
-    subprocess.run(
-        [
-            "ffmpeg", "-y", "-i", mp3,
-            "-ar", "44100", "-ac", "2", wav
-        ],
-        check=True,
-        capture_output=True
-    )
+# ---------- news + script ----------
+def fetch_news(used):
+    import feedparser
+    items = []
+    for u in FEEDS:
+        try:
+            feed = feedparser.parse(requests.get(u, headers=UA, timeout=30).content)
+            for e in feed.entries[:12]:
+                t = html.unescape(e.get("title", "")).strip()
+                s = re.sub(r"<[^>]+>", " ", html.unescape(e.get("summary", ""))).strip()
+                if t and t not in used:
+                    items.append({"title": t, "summary": s[:500]})
+        except Exception as ex:
+            print("feed error", u, ex)
+    return items[:20]
+
+def gemini_script(items):
+    listing = "\n".join(f"{i}. {x['title']} -- {x['summary']}" for i, x in enumerate(items))
+    prompt = f"""You write 60-second YouTube Shorts explainers in NEPALI (Devanagari script).
+From the news list below pick ONE story that is most interesting for a general Nepali audience.
+Use ONLY facts present in that story's title/summary. Do not invent numbers, names or quotes.
+Return JSON only:
+{{"source_index": <int>,
+ "yt_title": "<Nepali title, max 80 chars, curiosity-driven>",
+ "description": "<2 short Nepali lines>",
+ "tags": ["...", "..."],
+ "scenes": [{{"title": "<2-4 Nepali words, shown big on top>",
+              "hl": "<ONE word copied exactly from title to highlight>",
+              "caption": "<8-14 Nepali words, spoken narration, simple spoken style>",
+              "img": "<2-3 English words describing a generic stock photo>"}}]}}
+Rules: exactly 13 scenes. Scene 1 = strong hook question. Last scene = short outro asking viewers to follow.
+Each scene is a new idea; keep sentences short.
+
+NEWS:
+{listing}"""
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
+    for attempt in range(3):
+        try:
+            r = requests.post(url, params={"key": os.environ["GEMINI_API_KEY"]}, timeout=180,
+                              json={"contents": [{"parts": [{"text": prompt}]}],
+                                    "generationConfig": {"responseMimeType": "application/json", "temperature": 0.7}})
+            txt = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+            data = json.loads(txt)
+            assert 8 <= len(data["scenes"]) <= 16
+            data["source_index"] = int(data["source_index"])
+            items[data["source_index"]]
+            return data
+        except Exception as ex:
+            print("gemini retry", attempt, ex)
+    raise SystemExit("Gemini le script banauna sakena")
 
 
-# =====================================================
-# WORD HIGHLIGHT CAPTIONS
-# =====================================================
+# ---------- images ----------
+def stock_card(q, w=640, h=400):
+    img = None
+    try:
+        r = requests.get("https://pixabay.com/api/", timeout=30, params={
+            "key": os.environ["PIXABAY_API_KEY"], "q": q, "image_type": "photo",
+            "orientation": "horizontal", "per_page": 10, "safesearch": "true"}).json()
+        hits = r.get("hits", [])
+        if hits:
+            h0 = random.choice(hits[:5])
+            img = Image.open(io.BytesIO(requests.get(h0["largeImageURL"], timeout=60).content)).convert("RGB")
+    except Exception as ex:
+        print("pixabay error", ex)
+    return card_from(img, w, h)
 
-def make_chunks(words):
-    chunks = []
-    current = []
-
-    for word in words:
-        current.append(word)
-        if len(current) >= 3 or word[-1] in "।.,?!":
-            chunks.append(current)
-            current = []
-
-    if current:
-        chunks.append(current)
-
-    return chunks
-
-
-def caption_img(chunk, active):
-    size = 66
-
-    while True:
-        font = get_font(size)
-        space = font.getlength(" ")
-        widths = [font.getlength(word) for word in chunk]
-        total = (
-            sum(widths)
-            + space * (len(chunk) - 1)
-            + 24 * len(chunk)
-        )
-
-        if total <= W - 70 or size <= 28:
-            break
-        size -= 4
-
-    img = Image.new("RGBA", (W, BAND), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-
-    x = (W - total) / 2
-    cy = BAND // 2
-
-    for index, word in enumerate(chunk):
-        word_width = widths[index]
-        box_width = word_width + 24
-
-        if index == active:
-            draw.rounded_rectangle(
-                [
-                    x,
-                    cy - size * 0.72,
-                    x + box_width,
-                    cy + size * 0.72
-                ],
-                radius=16,
-                fill=GREEN
-            )
-
-        draw.text(
-            (x + 14, cy + 3),
-            word,
-            font=font,
-            fill=(0, 0, 0, 150),
-            anchor="lm"
-        )
-
-        draw.text(
-            (x + 12, cy),
-            word,
-            font=font,
-            fill="white",
-            anchor="lm",
-            stroke_width=5,
-            stroke_fill="black"
-        )
-
-        x += box_width + space
-
-    return np.array(img)
+def card_from(img, w=640, h=400):
+    if img is None:
+        img = Image.new("RGB", (w, h), (20, 24, 60))
+    else:
+        s = max(w / img.width, h / img.height)
+        img = img.resize((int(img.width * s) + 1, int(img.height * s) + 1))
+        l, t = (img.width - w) // 2, (img.height - h) // 2
+        img = img.crop((l, t, l + w, t + h))
+        tint = Image.new("RGB", (w, h), (10, 14, 50))
+        img = Image.blend(img, tint, 0.35)
+    m = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(m).rounded_rectangle((0, 0, w - 1, h - 1), 28, fill=255)
+    out = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    out.paste(img, (0, 0), m)
+    ImageDraw.Draw(out).rounded_rectangle((0, 0, w - 1, h - 1), 28, outline=(70, 76, 150), width=3)
+    return out
 
 
-# =====================================================
-# TRANSITIONS
-# =====================================================
+# ---------- frames ----------
+def wrap(words, f, maxw):
+    lines, cur, sp = [], [], f.getlength(" ")
+    for i, w in enumerate(words):
+        test = sum(f.getlength(words[j]) for j in cur + [i]) + sp * len(cur)
+        if cur and test > maxw:
+            lines.append(cur); cur = [i]
+        else:
+            cur.append(i)
+    if cur: lines.append(cur)
+    return lines
 
-def ease(value):
-    value = min(max(value, 0.0), 1.0)
-    return value * value * (3 - 2 * value)
+def draw_lines(d, words, colors, f, y, maxw, gap=14):
+    sp = f.getlength(" ")
+    for line in wrap(words, f, maxw):
+        total = sum(f.getlength(words[i]) for i in line) + sp * (len(line) - 1)
+        x = (W - total) / 2
+        for i in line:
+            d.text((x, y), words[i], font=f, fill=colors[i])
+            x += f.getlength(words[i]) + sp
+        y += f.size + gap
+    return y
 
-
-def make_pos(length, enter, leave):
-    def pos(t):
-        x = 0.0
-
-        if enter and t < TRANSITION:
-            x = -W + W * ease(t / TRANSITION)
-
-        if leave and t > length - TRANSITION:
-            x = W * ease(
-                (t - (length - TRANSITION)) / TRANSITION
-            )
-
-        return (int(x), 0)
-
-    return pos
-
-
-# =====================================================
-# BUILD EACH SCENE
-# =====================================================
-
-def build_scene(index, total_scenes, text, image_path, audio):
-    enter = index > 0
-    leave = index < total_scenes - 1
-
-    offset = TRANSITION if enter else 0.0
-    audio_duration = audio.duration
-    duration = audio_duration + GAP
-    length = duration + offset
-
-    bg = (
-        ImageClip(image_path)
-        .set_duration(length)
-        .resize(lambda t: 1 + 0.045 * t / length)
-        .set_position("center")
-    )
-
-    layers = [bg]
-    words = text.split()
-
-    if not words:
-        raise ValueError("Empty scene narration")
-
-    weights = [
-        max(1, len(word) + 1)
-        + (3 if word[-1] in "।.,?!" else 0)
-        for word in words
-    ]
-
-    scale = audio_duration / sum(weights)
-    current_time = offset
-    word_index = 0
-
-    for chunk in make_chunks(words):
-        for active_index in range(len(chunk)):
-            word_duration = weights[word_index] * scale
-            arr = caption_img(chunk, active_index)
-
-            layers.append(
-                ImageClip(arr)
-                .set_start(current_time)
-                .set_duration(word_duration)
-                .set_position((0, H // 2 - BAND // 2))
-            )
-
-            current_time += word_duration
-            word_index += 1
-
-    scene = (
-        CompositeVideoClip(layers, size=(W, H))
-        .set_duration(length)
-    )
-
-    scene = scene.set_position(
-        make_pos(length, enter, leave)
-    )
-
-    return scene, duration, offset
+def render_frame(bg, scene, card, k, path):
+    im = bg.copy()
+    d = ImageDraw.Draw(im)
+    tw = scene["title"].split()
+    hl = scene.get("hl", "").strip()
+    tcol = [ACCENT if w.strip("?!,.") == hl.strip("?!,.") else WHITE for w in tw]
+    draw_lines(d, tw, tcol, font(62), 110, W - 90)
+    im.paste(card, ((W - card.width) // 2, 370), card)
+    cw = scene["caption"].split()
+    ccol = [WHITE if i < k else (ACCENT if i == k else DIM) for i in range(len(cw))]
+    draw_lines(d, cw, ccol, font(46), 850, W - 90)
+    im.save(path)
 
 
-# =====================================================
-# YOUTUBE UPLOAD
-# =====================================================
+# ---------- voice ----------
+async def _tts(text, path):
+    import edge_tts
+    await edge_tts.Communicate(text, VOICE).save(path)
 
-def upload(path, title, description):
-    required = [
-        "YT_REFRESH_TOKEN",
-        "YT_CLIENT_ID",
-        "YT_CLIENT_SECRET"
-    ]
+def tts(text, mp3, wav):
+    for attempt in range(3):
+        try:
+            asyncio.run(_tts(text, mp3)); break
+        except Exception as ex:
+            print("tts retry", ex)
+    else:
+        raise SystemExit("TTS fail bhayo")
+    run(["ffmpeg", "-y", "-i", mp3, "-af", "apad=pad_dur=0.25", "-ar", "44100", "-ac", "1", wav])
 
-    missing = [
-        name for name in required
-        if not os.environ.get(name)
-    ]
 
-    if missing:
-        print(
-            "YouTube upload skipped. Missing secrets:",
-            ", ".join(missing)
-        )
-        return False
+# ---------- build video ----------
+def build_video(scenes, out="out.mp4", tts_fn=tts, card_fn=stock_card):
+    os.makedirs("work", exist_ok=True)
+    bg = make_bg()
+    vlines, alines = [], []
+    for n, sc in enumerate(scenes):
+        wav = f"work/s{n}.wav"
+        tts_fn(sc["caption"], f"work/s{n}.mp3", wav)
+        total = dur(wav)
+        card = card_fn(sc.get("img", "technology"))
+        words = sc["caption"].split()
+        wts = [len(w) + 2 for w in words]
+        for k, wt in enumerate(wts):
+            p = f"work/f{n}_{k}.png"
+            render_frame(bg, sc, card, k, p)
+            vlines.append(f"file '{os.path.abspath(p)}'\nduration {total * wt / sum(wts):.3f}")
+        alines.append(f"file '{os.path.abspath(wav)}'")
+    vlines.append(vlines[-1].split("\n")[0])          # concat demuxer: last frame repeat
+    open("work/v.txt", "w").write("\n".join(vlines))
+    open("work/a.txt", "w").write("\n".join(alines))
+    run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "work/a.txt", "-c", "copy", "work/audio.wav"])
+    run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "work/v.txt", "-i", "work/audio.wav",
+         "-vf", f"fps={FPS},format=yuv420p", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+         "-c:a", "aac", "-b:a", "160k", "-shortest", "-movflags", "+faststart", out])
+    return out
 
+
+# ---------- youtube ----------
+def upload(path, title, desc, tags):
     from google.oauth2.credentials import Credentials
     from googleapiclient.discovery import build
     from googleapiclient.http import MediaFileUpload
+    creds = Credentials(None, refresh_token=os.environ["YT_REFRESH_TOKEN"],
+                        token_uri="https://oauth2.googleapis.com/token",
+                        client_id=os.environ["YT_CLIENT_ID"], client_secret=os.environ["YT_CLIENT_SECRET"],
+                        scopes=["https://www.googleapis.com/auth/youtube.upload"])
+    yt = build("youtube", "v3", credentials=creds)
+    body = {"snippet": {"title": title[:95], "description": desc, "tags": tags[:15], "categoryId": "25"},
+            "status": {"privacyStatus": PRIVACY, "selfDeclaredMadeForKids": False}}
+    req = yt.videos().insert(part="snippet,status", body=body,
+                             media_body=MediaFileUpload(path, mimetype="video/mp4", resumable=True))
+    resp = None
+    while resp is None:
+        _, resp = req.next_chunk()
+    return resp["id"]
 
-    credentials = Credentials(
-        None,
-        refresh_token=os.environ["YT_REFRESH_TOKEN"],
-        token_uri="https://oauth2.googleapis.com/token",
-        client_id=os.environ["YT_CLIENT_ID"],
-        client_secret=os.environ["YT_CLIENT_SECRET"],
-        scopes=[
-            "https://www.googleapis.com/auth/youtube.upload"
-        ]
-    )
-
-    youtube = build(
-        "youtube",
-        "v3",
-        credentials=credentials
-    )
-
-    body = {
-        "snippet": {
-            "title": title[:90] + " #Shorts",
-            "description": (
-                description
-                + "\n\n#Shorts #Nepali #Motivation "
-                "#NepaliStory #RonNewsReels"
-            ),
-            "tags": [
-                "Shorts",
-                "Nepali",
-                "Nepali Story",
-                "Motivation",
-                "Ron News Reels"
-            ],
-            "categoryId": "22"
-        },
-        "status": {
-            "privacyStatus": os.environ.get("PRIVACY", "private"),
-            "selfDeclaredMadeForKids": False,
-            "containsSyntheticMedia": True
-        }
-    }
-
-    media = MediaFileUpload(
-        path,
-        mimetype="video/mp4",
-        chunksize=8 * 1024 * 1024,
-        resumable=True
-    )
-
-    request = youtube.videos().insert(
-        part="snippet,status",
-        body=body,
-        media_body=media
-    )
-
-    response = None
-
-    while response is None:
-        status, response = request.next_chunk()
-        if status:
-            print(
-                "YouTube upload progress:",
-                int(status.progress() * 100),
-                "%"
-            )
-
-    print(
-        "YouTube uploaded successfully:",
-        response["id"]
-    )
-    return True
-
-
-# =====================================================
-# MAIN VIDEO GENERATION
-# =====================================================
 
 def main():
-    print("=" * 50)
-    print("RON NEWS REELS")
-    print("NEPALI STORY SHORTS GENERATOR")
-    print("=" * 50)
-
-    for old_file in Path(".").glob("scene*"):
-        if old_file.is_file():
-            old_file.unlink()
-
-    story = make_story()
-    print("\nTITLE:", story["title"])
-
-    character = story.get("character", "")
-    scenes = story["scenes"]
-
-    video_clips = []
-    audio_clips = []
-    timeline = 0.0
-    audio_files = []
-
-    previous_image = None
-
-    for index, scene_data in enumerate(scenes):
-        print(f"\nProcessing scene {index + 1}/8")
-
-        image_path = f"scene{index}.jpg"
-        mp3_path = f"scene{index}.mp3"
-        wav_path = f"scene{index}.wav"
-
-        image_prompt = (
-            f"{character}. {scene_data['image']}"
-        )
-
-        get_image(
-            image_prompt,
-            image_path,
-            previous_image=previous_image
-        )
-        previous_image = image_path
-
-        asyncio.run(
-            make_voice(scene_data["text"], mp3_path)
-        )
-
-        to_wav(mp3_path, wav_path)
-        audio_files.append((mp3_path, wav_path))
-
-        audio = AudioFileClip(wav_path)
-
-        if audio.duration > 0.05:
-            audio = audio.subclip(0, audio.duration - 0.02)
-
-        clip, duration, offset = build_scene(
-            index,
-            len(scenes),
-            scene_data["text"],
-            image_path,
-            audio
-        )
-
-        video_clips.append(
-            clip.set_start(timeline - offset)
-        )
-
-        audio_clips.append(
-            audio.set_start(timeline)
-        )
-
-        timeline += duration
-
-    print("\nCombining all scenes...")
-
-    final_video = CompositeVideoClip(
-        video_clips,
-        size=(W, H)
-    ).set_duration(timeline)
-
-    final_audio = CompositeAudioClip(
-        audio_clips
-    ).set_duration(timeline)
-
-    final_video = final_video.set_audio(final_audio)
-
-    final_video.write_videofile(
-        OUTPUT,
-        fps=FPS,
-        codec="libx264",
-        audio_codec="aac",
-        bitrate="3500k",
-        audio_bitrate="128k",
-        preset="veryfast",
-        threads=2,
-        temp_audiofile="temp_audio.m4a",
-        remove_temp=True
-    )
-
-    full_text = " ".join(
-        scene["text"] for scene in scenes
-    )
-
-    print("\nVideo generation completed.")
-
-    upload(
-        OUTPUT,
-        story["title"],
-        full_text
-    )
-
-    print("\nRON NEWS REELS FINISHED SUCCESSFULLY!")
+    used = load_used()
+    items = fetch_news(used)
+    if not items:
+        raise SystemExit("naya news bhetiyena")
+    data = gemini_script(items)
+    src = items[data["source_index"]]
+    out = build_video(data["scenes"])
+    print("video ready, length", dur(out))
+    title = data["yt_title"]
+    if "#Shorts" not in title:
+        title = title[:85] + " #Shorts"
+    desc = data.get("description", "") + "\n\n#Shorts #Nepal #News"
+    vid = upload(out, title, desc, data.get("tags", []) + ["Shorts", "Nepal"])
+    print("uploaded: https://youtu.be/" + vid)
+    used.append(src["title"])
+    json.dump(used[-300:], open(USED_FILE, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 
 
 if __name__ == "__main__":
