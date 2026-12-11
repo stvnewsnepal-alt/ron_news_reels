@@ -5,6 +5,10 @@ on:
     - cron: "15 1 * * *"     # nepal 7:00 AM
     - cron: "15 13 * * *"    # nepal 7:00 PM
   workflow_dispatch:
+    inputs:
+      topic:
+        description: "Topic (khali rakhyo bhane topics.txt / default list bata)"
+        required: false
 
 permissions:
   contents: write
@@ -41,6 +45,8 @@ jobs:
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
           UPLOAD_PRIVACY: ${{ vars.UPLOAD_PRIVACY }}
           CHANNEL_NAME: ${{ vars.CHANNEL_NAME }}
+          HANDLE: ${{ vars.HANDLE }}
+          TOPIC: ${{ github.event.inputs.topic }}
         run: python main.py
 
       - name: Save posted list
