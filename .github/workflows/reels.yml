@@ -35,3 +35,8 @@ jobs:
           git add used.json || true
           git commit -m "update used news" || echo "nothing to commit"
           git push
+      - name: Run
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+        run: python main.py
