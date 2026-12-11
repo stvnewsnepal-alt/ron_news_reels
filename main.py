@@ -6,8 +6,8 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageFilter, ImageChops, 
 from gemini_helper import gemini_json
 
 # ================= settings =================
-CHANNEL = os.environ.get("CHANNEL_NAME", "Swasthya Gyan")
-HANDLE = os.environ.get("HANDLE", "@mychannel")
+CHANNEL = os.environ.get("CHANNEL_NAME", "HealthCare+")
+HANDLE = os.environ.get("HANDLE", "")
 TAGLINE = os.environ.get("TAGLINE", "SIMPLE HEALTH EXPLAINERS")
 CTA = os.environ.get("CTA", "सरल स्वास्थ्य जानकारीका लागि फलो गर्नुहोस्")
 PRIVACY = os.environ.get("UPLOAD_PRIVACY", "private") or "private"
@@ -330,9 +330,22 @@ def font_file(bold):
 
 
 @lru_cache(maxsize=None)
-def FNT(size, bold=True):
-    f = ImageFont.truetype(font_file(bold), int(size * SS))
-    if bold and "[" in font_file(bold):
+def latin_file(bold):
+    pats = (["LiberationSans-Bold.ttf", "DejaVuSans-Bold.ttf", "FreeSansBold.ttf"] if bold
+            else ["LiberationSans-Regular.ttf", "DejaVuSans.ttf", "FreeSans.ttf"]) + ["*.ttf"]
+    for p in pats:
+        hit = sorted(glob.glob(f"/usr/share/fonts/**/{p}", recursive=True))
+        if hit:
+            return hit[0]
+    raise RuntimeError("Latin font bhetiyena (fonts-liberation install garnu)")
+
+
+@lru_cache(maxsize=None)
+def PXF(px, bold, latin):
+    """px = pixel size. latin=True bhane English font, nabhaye Devanagari font."""
+    path = latin_file(bold) if latin else font_file(bold)
+    f = ImageFont.truetype(path, int(px))
+    if bold and "[" in path:
         try:
             f.set_variation_by_name("Bold")
         except Exception:
@@ -340,8 +353,42 @@ def FNT(size, bold=True):
     return f
 
 
-def lerp(c, a):
-    return tuple(int(BG[i] + (c[i] - BG[i]) * a) for i in range(3))
+def segs(text):
+    """text lai (is_devanagari, run) ma bhaagne, taaki har run ko sahi font huncha."""
+    out = []
+    for ch in text:
+        dev = ("\u0900" <= ch <= "\u097f") or ch in "\u200c\u200d"
+        if ch.isspace() and out:
+            dev = out[-1][0]
+        if out and out[-1][0] == dev:
+            out[-1][1] += ch
+        else:
+            out.append([dev, ch])
+    return out
+
+
+def run_len(text, px, bold):
+    return sum(PXF(px, bold, not dev).getlength(r) for dev, r in segs(text))
+
+
+def tlen(text, size, bold=True):
+    """logical px (SS le guna gareko) ma lambai"""
+    return run_len(text, int(size * SS), bold)
+
+
+def draw_runs(d, x, ybase, text, px, bold, fill, ah="l", stroke=0, stroke_fill=None):
+    total = run_len(text, px, bold)
+    x = x - total / 2 if ah == "m" else (x - total if ah == "r" else x)
+    for dev, r in segs(text):
+        f = PXF(px, bold, not dev)
+        kw = {"stroke_width": stroke, "stroke_fill": stroke_fill} if stroke else {}
+        d.text((x, ybase), r, font=f, fill=fill, anchor="ls", **kw)
+        x += f.getlength(r)
+
+
+def lerp(c, a, base=None):
+    base = base or BG
+    return tuple(int(base[i] + (c[i] - base[i]) * a) for i in range(3))
 
 
 def ease(x):
@@ -408,9 +455,20 @@ class Cv:
                                      outline=lerp(col, a) if col else None,
                                      fill=lerp(fill, a) if fill else None, width=int(w * SS))
 
-    def text(self, x, y, s, size, col, a=1.0, anchor="lm", bold=True):
+    def text(self, x, y, s, size, col, a=1.0, anchor="lm", bold=True, base=None):
         if a > 0 and s:
-            self.d.text((x * SS, y * SS), s, font=FNT(size, bold), fill=lerp(col, a), anchor=anchor)
+            draw_runs(self.d, x * SS, (y + 0.3 * size) * SS, s, int(size * SS), bold, lerp(col, a, base), anchor[0])
+
+    def paste_logo(self, cx, cy, width, a=1.0, scale=1.0):
+        lg = get_logo()
+        if lg is None or a <= 0:
+            return False
+        w = int(width * scale * SS)
+        h = int(w * lg.size[1] / lg.size[0])
+        im = lg.resize((w, h), Image.LANCZOS)
+        al = im.getchannel("A").point(lambda v: int(v * min(a, 1.0)))
+        self.im.paste(im.convert("RGB"), (int(cx * SS - w / 2), int(cy * SS - h / 2)), al)
+        return True
 
     def glow(self, cx, cy, r, col, a=1.0):
         if a > 0:
@@ -429,11 +487,10 @@ class Cv:
 
 
 def wrap_text(text, size, maxw, bold=True):
-    f = FNT(size, bold)
     lines, cur = [], ""
     for w in text.split():
         t = (cur + " " + w).strip()
-        if f.getlength(t) <= maxw * SS or not cur:
+        if tlen(t, size, bold) <= maxw * SS or not cur:
             cur = t
         else:
             lines.append(cur)
@@ -522,6 +579,42 @@ def icon_glow(kind):
             "shield": GREEN2, "user": LBLUE}.get(kind, PURPLE)
 
 
+# ================= logo =================
+_LOGO = {}
+
+
+def get_logo():
+    """logo.png (safed background) -> dark background ko lagi RGBA: navy -> safed, rato jastai"""
+    if "v" in _LOGO:
+        return _LOGO["v"]
+    _LOGO["v"] = None
+    for p in ("logo.png", "Logo.png", "logo.jpg"):
+        if os.path.exists(p):
+            try:
+                raw = Image.open(p).convert("RGBA")
+                im = Image.new("RGB", raw.size, (255, 255, 255))
+                im.paste(raw, (0, 0), raw)
+                inv = ImageChops.invert(im.convert("L"))
+                box = inv.point(lambda v: 255 if v > 40 else 0).getbbox()
+                if box:
+                    pad = 6
+                    im = im.crop((max(box[0] - pad, 0), max(box[1] - pad, 0),
+                                  min(box[2] + pad, im.size[0]), min(box[3] + pad, im.size[1])))
+                r, g, b = im.split()
+                mn = ImageChops.darker(ImageChops.darker(r, g), b)
+                alpha = ImageChops.invert(mn)
+                alpha = alpha.point(lambda v: 0 if v < 12 else min(255, int(v * 1.15)))
+                redm = ImageChops.subtract(r, b).point(lambda v: 255 if v > 40 else 0)
+                out = Image.new("RGB", im.size, (238, 243, 255))
+                out.paste(Image.new("RGB", im.size, (240, 36, 36)), (0, 0), redm)
+                out.putalpha(alpha)
+                _LOGO["v"] = out
+            except Exception as e:
+                print("logo error", e)
+            break
+    return _LOGO["v"]
+
+
 # ================= visuals =================
 def v_icon(cv, v, t, T, si):
     kind = v.get("icon", "heart")
@@ -584,7 +677,7 @@ def v_stat(cv, v, t, T, si):
     cv.circle(360, 430, 112, PURPLE, a=a0 * 0.8, w=2)
     big = str(v.get("big", ""))
     size = 76
-    while FNT(size, True).getlength(big) > 190 * SS and size > 30:
+    while tlen(big, size, True) > 190 * SS and size > 30:
         size -= 4
     cv.text(360, 430, big, size, WHITE, a0, "mm")
     draw_icon(cv, kind, 360, 640, a1, 0.9)
@@ -609,14 +702,13 @@ def v_card(cv, v, t, T, si):
         cv.circle(x0 + 30 + i * 24, y0 + 30, 6, fill=[(255, 95, 86), (255, 189, 46), (39, 201, 63)][i], a=a0)
     cv.text(x0 + 110, y0 + 30, head, 22, (110, 115, 135), a0, "lm", bold=False)
     y = y0 + 70
+    CARD = (242, 243, 247)
     for i, (lab, vl) in enumerate(items):
         ai = ap(t, 0.4 + 0.5 * i)
-        cv.d.text(((x0 + 40) * SS, (y + 16) * SS), lab, font=FNT(24, False),
-                  fill=tuple(int(242 + (c - 242) * ai) for c in (120, 125, 145)), anchor="lm")
+        cv.text(x0 + 40, y + 16, lab, 24, (120, 125, 145), ai, "lm", bold=False, base=CARD)
         y += 38
         for ln in vl:
-            cv.d.text(((x0 + 40) * SS, (y + 26) * SS), ln, font=FNT(38, True),
-                      fill=tuple(int(242 + (c - 242) * ai) for c in (20, 24, 40)), anchor="lm")
+            cv.text(x0 + 40, y + 26, ln, 38, (20, 24, 40), ai, "lm", base=CARD)
             y += 60
         y += 14
         cv.d.line([((x0 + 40) * SS, y * SS), ((x0 + cw - 40) * SS, y * SS)], fill=(222, 224, 232), width=2 * SS)
@@ -672,16 +764,26 @@ def v_ecg(cv, v, t, T, si):
 
 
 def v_outro(cv, v, t, T, si):
-    a0, a1 = ap(t, 0.1), ap(t, 0.7)
-    pulse = 1 + 0.05 * math.sin(t * 3)
-    cv.glow(360, 450, 100, GREEN, a0 * 0.8)
-    cv.circle(360, 450, 120 * pulse, GREEN, a=a0 * 0.25, w=2)
-    cv.circle(360, 450, 96, GREEN, a=a0 * 0.8, w=3)
-    cv.rrect(336, 410, 384, 490, 6, fill=GREEN, a=a0); cv.rrect(320, 426, 400, 474, 6, fill=GREEN, a=a0)
-    cv.text(360, 650, HANDLE, 44, WHITE, a1, "mm")
-    cv.text(360, 710, TAGLINE, 18, BLUE, a1, "mm", bold=False)
-    for i, ln in enumerate(wrap_text(CTA, 26, 600, False)[:2]):
-        cv.text(360, 770 + i * 40, ln, 26, GRAY, ap(t, 1.2), "mm", bold=False)
+    a0, a1 = ap(t, 0.1, 0.6), ap(t, 0.8)
+    pulse = 1 + 0.04 * math.sin(t * 3)
+    if get_logo() is not None:
+        cv.glow(360, 470, 150 * pulse, BLUE, a0 * 0.8)
+        cv.paste_logo(360, 470, 620, a0, 0.85 + 0.15 * ease(t / 0.7))
+        y = 640
+    else:
+        cv.glow(360, 450, 100, GREEN, a0 * 0.8)
+        cv.circle(360, 450, 96, GREEN, a=a0 * 0.8, w=3)
+        cv.rrect(336, 410, 384, 490, 6, fill=GREEN, a=a0); cv.rrect(320, 426, 400, 474, 6, fill=GREEN, a=a0)
+        cv.text(360, 620, CHANNEL, 52, WHITE, a1, "mm")
+        y = 700
+    if HANDLE:
+        cv.text(360, y, HANDLE, 40, WHITE, a1, "mm")
+        y += 60
+    if get_logo() is None and TAGLINE:
+        cv.text(360, y, TAGLINE, 18, BLUE, a1, "mm", bold=False)
+        y += 50
+    for i, ln in enumerate(wrap_text(CTA, 28, 600, False)[:2]):
+        cv.text(360, y + 40 + i * 44, ln, 28, GRAY, ap(t, 1.2), "mm", bold=False)
 
 
 VISUALS = {"icon": v_icon, "flow": v_flow, "list": v_list, "stat": v_stat, "card": v_card,
@@ -693,9 +795,8 @@ def draw_title(cv, heading, accent, t):
     words = heading.split() or [""]
     size = 60
     while True:
-        f = FNT(size, True)
-        sp = f.getlength(" ") / SS
-        tw = sum(f.getlength(w) / SS for w in words) + sp * (len(words) - 1)
+        sp = tlen(" ", size) / SS
+        tw = sum(tlen(w, size) / SS for w in words) + sp * (len(words) - 1)
         if tw <= W - 70 or size <= 34:
             break
         size -= 4
@@ -704,15 +805,14 @@ def draw_title(cv, heading, accent, t):
     for i, w in enumerate(words):
         a = ap(t, 0.05 + 0.12 * i, 0.35)
         cv.text(x, 120 + (1 - a) * 16, w, size, PURPLE if i == idx else WHITE, a, "lm")
-        x += f.getlength(w) / SS + sp
+        x += tlen(w, size) / SS + sp
 
 
 def layout_caption(text):
-    f = FNT(40, True)
-    sp = f.getlength(" ")
+    sp = tlen(" ", 40)
     lines, cur, cw_ = [], [], 0
     for w in text.split():
-        wl = f.getlength(w)
+        wl = tlen(w, 40)
         add = wl if not cur else sp + wl
         if cur and cw_ + add > (W - 100) * SS:
             lines.append((cur, cw_)); cur, cw_ = [w], wl
@@ -727,7 +827,7 @@ def layout_caption(text):
         x, y = (W * SS - tw) / 2 / SS, top + li * lh
         for w in ws:
             pos.append((w, x, y))
-            x += (f.getlength(w) + sp) / SS
+            x += (tlen(w, 40) + sp) / SS
     return pos
 
 
@@ -834,7 +934,9 @@ def build_video(scenes, voice, bounds):
             if p_ < acc:
                 break
         draw_caption(cv, sc["pos"], sc["keysset"], k)
-        cv.text(W / 2, 1238, CHANNEL, 22, (62, 70, 104), 1, "mm", bold=False)
+        if cap_si < n - 1:
+            if not cv.paste_logo(W / 2, 1236, 150, 0.9):
+                cv.text(W / 2, 1236, CHANNEL, 22, (96, 106, 140), 1, "mm", bold=False)
         ff.stdin.write(cv.out().tobytes())
     ff.stdin.close()
     if ff.wait() != 0:
@@ -854,35 +956,30 @@ def make_thumb(icon, l1, l2, out="thumb.jpg"):
     cv.glow(960, 360, 220, col, 1.0)
     cv.circle(960, 360, 250, col, a=0.35, w=3)
     draw_icon(cv, icon, 960, 360, 1.0, 7.0)
+    has_logo = cv.paste_logo(210, 640, 340, 1.0)
     img = bgc.resize((TW, TH), Image.BOX)
     d = ImageDraw.Draw(img)
-
-    def F2(sz):
-        f = ImageFont.truetype(font_file(True), sz)
-        if "[" in font_file(True):
-            try: f.set_variation_by_name("Bold")
-            except Exception: pass
-        return f
     d.rounded_rectangle([50, 50, 330, 120], radius=14, fill=(24, 160, 90))
-    d.text((190, 85), "स्वास्थ्य जानकारी", font=F2(34), fill="white", anchor="mm")
+    draw_runs(d, 190, 100, "स्वास्थ्य जानकारी", 34, True, (255, 255, 255), "m")
 
     def lines_for(text, sz):
-        f = F2(sz); out_, cur = [], ""
+        out_, cur = [], ""
         for w in text.split():
             t_ = (cur + " " + w).strip()
-            if f.getlength(t_) <= 640 or not cur: cur = t_
+            if run_len(t_, sz, True) <= 640 or not cur: cur = t_
             else: out_.append(cur); cur = w
         if cur: out_.append(cur)
         return out_
     size = 110
-    while size > 52 and (len(lines_for(l1, size)) + len(lines_for(l2, size))) * size * 1.35 > 480:
+    while size > 52 and (len(lines_for(l1, size)) + len(lines_for(l2, size))) * size * 1.35 > 440:
         size -= 6
-    y = 170
+    y = 170 + size
     for ln in lines_for(l1, size):
-        d.text((54, y), ln, font=F2(size), fill=(255, 255, 255), anchor="lt", stroke_width=3, stroke_fill=(0, 0, 0)); y += int(size * 1.35)
+        draw_runs(d, 54, y, ln, size, True, (255, 255, 255), "l", 3, (0, 0, 0)); y += int(size * 1.35)
     for ln in lines_for(l2, size):
-        d.text((54, y), ln, font=F2(size), fill=(255, 214, 10), anchor="lt", stroke_width=3, stroke_fill=(0, 0, 0)); y += int(size * 1.35)
-    d.text((54, TH - 50), CHANNEL, font=F2(34), fill=(235, 235, 245), anchor="lm")
+        draw_runs(d, 54, y, ln, size, True, (255, 214, 10), "l", 3, (0, 0, 0)); y += int(size * 1.35)
+    if not has_logo:
+        draw_runs(d, 54, TH - 40, CHANNEL, 34, True, (235, 235, 245), "l")
     q = 90
     img.save(out, "JPEG", quality=q)
     while os.path.getsize(out) > 1_900_000 and q > 50:
@@ -903,7 +1000,7 @@ def yt_token():
 
 def upload(path, title, desc):
     meta = {"snippet": {"title": (title + " #Shorts")[:95], "description": desc,
-                        "tags": ["Health", "Swasthya", "Nepal", "Shorts"], "categoryId": "27"},
+                        "tags": ["Health", "HealthCare", "Nepal", "Shorts"], "categoryId": "27"},
             "status": {"privacyStatus": PRIVACY, "selfDeclaredMadeForKids": False}}
     B = "xxBOUNDARYxx"
     body = (f"--{B}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"
@@ -932,7 +1029,7 @@ def set_thumbnail(video_id, tok, path):
 
 
 def main():
-    print("raqm:", features.check("raqm"))
+    print("raqm:", features.check("raqm"), "| logo:", get_logo() is not None)
     os.makedirs("work", exist_ok=True)
     posted = load_posted()
     topic = pick_topic(posted)
@@ -948,7 +1045,7 @@ def main():
     icon = th.get("icon") if th.get("icon") in ICONS.split("|") else "heart"
     thumb = make_thumb(icon, str(th.get("l1") or topic), str(th.get("l2") or ""))
     vid, tok = upload(video, data.get("title") or topic,
-                      f"{topic}\n\nयो भिडियो सामान्य जानकारीका लागि मात्र हो। स्वास्थ्य समस्या भए डाक्टरसँग सल्लाह लिनुहोस्।\n\n#health #swasthya #nepal #shorts")
+                      f"{topic}\n\nयो भिडियो सामान्य जानकारीका लागि मात्र हो। स्वास्थ्य समस्या भए डाक्टरसँग सल्लाह लिनुहोस्।\n\nHealthCare+ | Better Health, Brighter Life\n#health #healthcare #nepal #shorts")
     set_thumbnail(vid, tok, thumb)
     if not os.environ.get("TOPIC", "").strip():
         posted.append(topic)
