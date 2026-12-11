@@ -1,34 +1,25 @@
-import os, re, json, glob, math, asyncio, subprocess
-import requests
+import os, re, io, json, glob, math, bisect, base64, asyncio, subprocess
+import xml.etree.ElementTree as ET
 from functools import lru_cache
-from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageChops
-import edge_tts
+import requests
+from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageFilter, ImageChops, features
 from gemini_helper import gemini_json
 
-# ================= settings (GitHub Variables ma rakhna sakinchha) =================
-CHANNEL = os.environ.get("CHANNEL_NAME", "My Channel")
-CATEGORY = os.environ.get("CATEGORY", "CODING BASICS")
-HANDLE = os.environ.get("HANDLE", "@mychannel")
-TAGLINE = os.environ.get("TAGLINE", "BEGINNER-FRIENDLY CODING EXPLAINERS")
-CTA = os.environ.get("CTA", "Follow for simple tech breakdowns")
-LANG = os.environ.get("LANG_MODE", "ne")          # ne = Nepali, hi = Hindi
+# ================= settings =================
+CHANNEL = os.environ.get("CHANNEL_NAME", "Ron News Nepal")
 PRIVACY = os.environ.get("UPLOAD_PRIVACY", "private") or "private"
-VOICES = {"ne": "ne-NP-SagarNeural", "hi": "hi-IN-MadhurNeural"}
-VOICE = VOICES.get(LANG, VOICES["ne"])
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+TTS_VOICE = os.environ.get("TTS_VOICE", "Orus").strip() or "Orus"      # Gemini voice
+EDGE_VOICE = os.environ.get("EDGE_VOICE", "ne-NP-HemkalaNeural").strip() or "ne-NP-HemkalaNeural"
+FEEDS = ["https://www.onlinekhabar.com/feed", "https://www.setopati.com/feed"]
+UA = {"User-Agent": "Mozilla/5.0"}
 
 W, H, SS, FPS = 720, 1280, 2, 30
-BG = (6, 10, 20)
-WHITE, GRAY, DGRAY = (236, 240, 248), (125, 138, 160), (52, 66, 90)
-BLUE, ORANGE, GREEN = (64, 168, 240), (245, 166, 35), (56, 200, 110)
-COL = {"white": WHITE, "blue": BLUE, "orange": ORANGE, "green": GREEN, "gray": GRAY}
-
-DEFAULT_TOPICS = [
-    "API bhaneko k ho?", "Git ra GitHub k ho?", "Database bhaneko k ho?",
-    "Frontend ra Backend ko pharak", "HTTP ra HTTPS k ho?", "Cloud computing k ho?",
-    "JSON bhaneko k ho?", "Docker k ho?", "DNS le kasari kaam garchha?",
-    "Variable ra Function k ho?", "Loop bhaneko k ho?", "Cookies ra Session k ho?",
-    "Server bhaneko k ho?", "SQL ra NoSQL ko pharak", "Open source k ho?",
-]
+BG = (6, 10, 22)
+WHITE, GRAY, DIM = (240, 243, 250), (130, 142, 165), (74, 82, 112)
+PURPLE, PURPLE_DIM = (122, 130, 255), (60, 66, 130)
+ORANGE, GREEN, BLUE, DGRAY = (245, 166, 35), (56, 200, 110), (64, 168, 240), (52, 66, 90)
+BX, BY, BW, BH = 40, 230, 640, 530
 
 
 def sh(cmd):
@@ -39,7 +30,12 @@ def sh(cmd):
     return r.stdout
 
 
-# ================= topic + script =================
+def dur(path):
+    return float(sh(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                     "-of", "csv=p=0", path]).strip())
+
+
+# ================= news =================
 def load_posted():
     try:
         return json.load(open("posted.json"))
@@ -47,95 +43,245 @@ def load_posted():
         return []
 
 
-def pick_topic(posted):
-    t = os.environ.get("TOPIC", "").strip()
-    if t:
-        return t
-    topics = DEFAULT_TOPICS
-    if os.path.exists("topics.txt"):
-        topics = [x.strip() for x in open("topics.txt", encoding="utf-8") if x.strip()]
-    for x in topics:
-        if x not in posted:
-            return x
+def pick_news(posted):
+    for url in FEEDS:
+        try:
+            root = ET.fromstring(requests.get(url, headers=UA, timeout=30).content)
+        except Exception as e:
+            print("feed error", url, e)
+            continue
+        for it in root.iter("item"):
+            link = (it.findtext("link") or "").strip()
+            if not link or link in posted:
+                continue
+            title = (it.findtext("title") or "").strip()
+            desc = re.sub(r"<[^>]+>", " ", it.findtext("description") or "").strip()
+            return {"title": title, "desc": desc[:1200], "link": link}
     return None
 
 
-def make_script(topic):
-    if LANG == "hi":
-        cap_lang, say_lang = "Roman Hindi (Hinglish)", "शुद्ध हिन्दी (देवनागरी)"
-    else:
-        cap_lang, say_lang = "Roman Nepali", "सरल नेपाली (देवनागरी)"
-    prompt = f"""You write scripts for 55-second vertical coding-explainer videos for complete beginners.
-Topic: "{topic}"
+def get_image(link, out):
+    try:
+        html = requests.get(link, headers=UA, timeout=30).text
+        m = re.search(r'property=["\']og:image["\'][^>]*content=["\']([^"\']+)', html) \
+            or re.search(r'content=["\']([^"\']+)["\'][^>]*property=["\']og:image', html)
+        if not m:
+            return None
+        open(out, "wb").write(requests.get(m.group(1), headers=UA, timeout=30).content)
+        Image.open(out).verify()
+        return out
+    except Exception as e:
+        print("image error", e)
+        return None
 
-Return ONLY JSON:
-{{"title": "short YouTube title (Roman script)", "scenes": [ ... ]}}
 
-Make 5 or 6 scenes, in this order: one "hero", then 3 or 4 of ("flow" or "list"), then one "outro".
-Scene fields:
-- every scene: "type", "section" (2-4 word UPPERCASE English label), "beats"
-- "beats": 2 or 3 items per scene, each {{"caption": ..., "say": ...}}
-    caption = one short sentence (max 12 words) in {cap_lang}, technical words stay in English.
-    say = the same sentence in {say_lang}; write English tech words in Devanagari so the voice reads them well.
-    Total of all beats across the video: 15 to 18 beats.
-- "hero": "big" (1-4 chars, e.g. "API"), "tags": [["WORD","blue"],["WORD","orange"]], "title" (UPPERCASE English, max 4 words), "sub" (short English line)
-- "flow": optional "top" (UPPERCASE English), "nodes": 2 to 4 items {{"label": UPPERCASE, "sub": short English, "color": "white|blue|orange", "icon": "user|phone|server|db|cloud|bell|code|api"}},
-         "edges": list of (nodes-1) short English labels like "1. Order", optional "back": short English label for a return arrow
-- "list": "head" (UPPERCASE English), "title" (UPPERCASE English), "items": 2 to 4 items {{"name": ..., "sub": short English}}
-- "outro": nothing extra, its beats should say thanks and ask to follow.
-Use an everyday analogy (e.g. restaurant) for the first flow. Be factually correct and simple."""
+# ================= script (Gemini) =================
+def make_script(news, has_photo):
+    prompt = f"""तिमी नेपाली समाचारको YouTube Shorts स्क्रिप्ट लेखक हौ। तल दिइएको समाचारमा मात्र आधारित भएर
+शुद्ध औपचारिक नेपालीमा करिब ६० सेकेन्डको भिडियो स्क्रिप्ट लेख।
+
+केवल JSON फर्काऊ:
+{{"title": "YouTube शीर्षक (नेपाली, ६० अक्षर भित्र)",
+  "thumb": {{"l1": "थम्बनेलको पहिलो पङ्क्ति (३-४ शब्द)", "l2": "दोस्रो पङ्क्ति, जोड दिने शब्द (२-३ शब्द)"}},
+  "scenes": [{{"heading": "", "accent": "", "say": "", "keys": [], "visual": {{}}}}]}}
+
+नियम:
+- ७ वटा दृश्य। सबै "say" जोड्दा १३०-१५० शब्द। प्रत्येक "say" १-२ वाक्य (२२ शब्द भित्र), तथ्य मात्र, अनुमान नगर्ने।
+- पहिलो दृश्यले मुख्य कुरा भन्ने, अन्तिम दृश्यमा सारांश।
+- "heading": २-३ शब्दको छोटो शीर्षक, "accent": heading को एउटा शब्द।
+- "keys": "say" मा भएका १-३ मुख्य शब्द (हुबहु उही रूपमा)।
+- "visual" यीमध्ये एक:
+  {{"type":"photo"}}  (समाचारको फोटो; {"यो उपलब्ध छ" if has_photo else "यो प्रयोग नगर्ने"})
+  {{"type":"card","header":"छोटो नाम","rows":[["लेबल","मान"], ...]}}  (बढीमा ३ पङ्क्ति, समाचारमा भएका तथ्य मात्र)
+  {{"type":"stat","big":"मुख्य सङ्ख्या वा शब्द","label":"के को सङ्ख्या"}}
+  {{"type":"flow","nodes":[{{"label":"","sub":"","icon":"user|phone|server|db|cloud|bell|code|building"}}],"edges":["छोटो लेबल"]}} (२-३ node, edges = node-१ वटा)
+- कम्तीमा २ दृश्यमा card वा stat राख। समाचारमा नभएको कुरा कहिल्यै नलेख्ने।
+
+समाचार शीर्षक: {news['title']}
+विवरण: {news['desc']}"""
     data = gemini_json(prompt)
     if not data or not data.get("scenes"):
         return None
-    return normalize(data)
-
-
-def normalize(data):
     scenes = []
     for sc in data["scenes"]:
-        t = sc.get("type")
-        beats = [b for b in (sc.get("beats") or []) if b.get("say") and b.get("caption")]
-        if t not in ("hero", "flow", "list", "outro") or not beats:
+        say = str(sc.get("say") or "").strip()
+        v = sc.get("visual") or {}
+        t = v.get("type")
+        if not say:
             continue
-        sc["beats"] = beats[:3]
-        sc["section"] = str(sc.get("section") or "").upper()[:32]
+        if t == "photo" and not has_photo:
+            t = None
+        if t == "card" and not v.get("rows"):
+            t = None
+        if t == "stat" and not v.get("big"):
+            t = None
         if t == "flow":
-            nodes = (sc.get("nodes") or [])[:4]
+            nodes = (v.get("nodes") or [])[:3]
             if len(nodes) < 2:
-                continue
-            edges = list(sc.get("edges") or [])[:len(nodes) - 1]
-            edges += [""] * (len(nodes) - 1 - len(edges))
-            sc["nodes"], sc["edges"] = nodes, edges
-        if t == "list":
-            sc["items"] = (sc.get("items") or [])[:4]
-            if not sc["items"]:
-                continue
+                t = None
+            else:
+                edges = list(v.get("edges") or [])[:len(nodes) - 1]
+                edges += [""] * (len(nodes) - 1 - len(edges))
+                v["nodes"], v["edges"] = nodes, edges
+        if t not in ("photo", "card", "stat", "flow"):
+            t = "photo" if has_photo else "stat"
+            v = {"type": t, "big": sc.get("heading") or "समाचार", "label": ""}
+        v["type"] = t
+        sc["visual"], sc["say"] = v, say
         scenes.append(sc)
-    if not scenes:
+    if len(scenes) < 3:
         return None
-    if scenes[-1]["type"] != "outro":
-        scenes.append({"type": "outro", "section": "SUMMARY",
-                       "beats": [{"caption": "Follow garnus, aaja ko lagi yati nai!",
-                                  "say": "फलो गर्नुहोस्, आजको लागि यति नै!"}]})
     data["scenes"] = scenes
     return data
 
 
-# ================= drawing toolkit (supersampled) =================
+# ================= voice =================
+def _find_tts_models():
+    names = []
+    env = os.environ.get("GEMINI_TTS_MODEL", "").strip()
+    if env:
+        names.append(env)
+    try:
+        r = requests.get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",
+                         headers={"x-goog-api-key": GEMINI_KEY}, timeout=30)
+        found = [m["name"].split("/")[-1] for m in r.json().get("models", [])]
+        found = sorted([n for n in found if "tts" in n], reverse=True)
+        found.sort(key=lambda n: ("lite" in n))
+        names += [n for n in found if n not in names]
+    except Exception as e:
+        print("model list error", e)
+    return names
+
+
+def gemini_tts(text, out_wav):
+    """Ek call ma pura narration. Safal bhayo bhane True."""
+    if not GEMINI_KEY:
+        return False
+    prompt = ("Read the following in a clear, confident, natural Nepali news-presenter voice, "
+              "at a brisk but pleasant pace, with short natural pauses between sentences:\n\n" + text)
+    body = {"contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseModalities": ["AUDIO"],
+                                 "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": TTS_VOICE}}}}}
+    for model in _find_tts_models():
+        for i in range(2):
+            try:
+                r = requests.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                    headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
+                    json=body, timeout=300)
+                data = r.json()
+            except Exception as e:
+                print(f"[tts {model}] exception", e)
+                continue
+            try:
+                part = data["candidates"][0]["content"]["parts"][0]["inlineData"]
+                raw = base64.b64decode(part["data"])
+                mime = part.get("mimeType", "")
+                if raw[:4] == b"RIFF":
+                    open("work/tts_raw.wav", "wb").write(raw)
+                    sh(["ffmpeg", "-y", "-i", "work/tts_raw.wav", "-ar", "44100", "-ac", "2", out_wav])
+                else:
+                    m = re.search(r"rate=(\d+)", mime)
+                    rate = m.group(1) if m else "24000"
+                    open("work/tts_raw.pcm", "wb").write(raw)
+                    sh(["ffmpeg", "-y", "-f", "s16le", "-ar", rate, "-ac", "1", "-i", "work/tts_raw.pcm",
+                        "-ar", "44100", "-ac", "2", out_wav])
+                print(f"Gemini TTS ok: {model} / {TTS_VOICE}")
+                return True
+            except Exception:
+                print(f"[tts {model}] status={r.status_code} body={str(data)[:300]}")
+                if r.status_code in (404, 400, 403):
+                    break
+                if r.status_code == 429 and "day" in str(data).lower():
+                    break
+                import time; time.sleep(15 * (i + 1))
+    return False
+
+
+def edge_voice(scenes):
+    import edge_tts
+    wavs, bounds, clock = [], [0.0], 0.0
+    for i, sc in enumerate(scenes):
+        mp3, wav = f"work/e{i}.mp3", f"work/e{i}.wav"
+        for k in range(3):
+            try:
+                asyncio.run(edge_tts.Communicate(sc["say"], EDGE_VOICE, rate="+8%").save(mp3))
+                if os.path.getsize(mp3) > 1000:
+                    break
+            except Exception as e:
+                print("edge retry", k, e)
+        sh(["ffmpeg", "-y", "-i", mp3, "-ar", "44100", "-ac", "2", "-af", "apad=pad_dur=0.3", wav])
+        clock += dur(wav)
+        bounds.append(clock)
+        wavs.append(wav)
+    with open("work/e_list.txt", "w") as f:
+        for w in wavs:
+            f.write(f"file '{os.path.basename(w)}'\n")
+    sh(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "work/e_list.txt", "-c", "copy", "work/voice.wav"])
+    return "work/voice.wav", bounds
+
+
+def find_silences(wav):
+    r = subprocess.run(["ffmpeg", "-i", wav, "-af", "silencedetect=noise=-32dB:d=0.18", "-f", "null", "-"],
+                       capture_output=True, text=True)
+    ends = re.findall(r"silence_end: ([\d.]+) \| silence_duration: ([\d.]+)", r.stderr)
+    return [(float(e) - float(d), float(e)) for e, d in ends]
+
+
+def align(wav, texts):
+    total = dur(wav)
+    sil = find_silences(wav)
+    lead = sil[0][1] if sil and sil[0][0] < 0.05 else 0.0
+    tail = sil[-1][0] if sil and sil[-1][1] >= total - 0.05 else total
+    chars = [max(1, len(re.sub(r"\s", "", t))) for t in texts]
+    acc, cum = 0, []
+    for c in chars:
+        acc += c
+        cum.append(acc)
+    inner = [s for s in sil if s[0] > lead + 0.1 and s[1] < tail - 0.1]
+    bounds = [0.0]
+    for i in range(len(texts) - 1):
+        est = lead + (tail - lead) * cum[i] / acc
+        cands = [s for s in inner
+                 if abs((s[0] + s[1]) / 2 - est) <= 1.6 and (s[0] + s[1]) / 2 > bounds[-1] + 1.2]
+        b = (lambda s: (s[0] + s[1]) / 2)(max(cands, key=lambda s: s[1] - s[0])) if cands else est
+        bounds.append(max(b, bounds[-1] + 1.0))
+    bounds.append(max(total, bounds[-1] + 1.0))
+    return bounds
+
+
+def make_voice(scenes):
+    os.makedirs("work", exist_ok=True)
+    text = " ".join(sc["say"] for sc in scenes)
+    if gemini_tts(text, "work/g.wav"):
+        sh(["ffmpeg", "-y", "-i", "work/g.wav", "-af", "apad=pad_dur=0.7", "work/voice.wav"])
+        return "work/voice.wav", align("work/voice.wav", [sc["say"] for sc in scenes])
+    print("Gemini TTS bhayena, edge-tts use garchhu:", EDGE_VOICE)
+    return edge_voice(scenes)
+
+
+# ================= drawing toolkit =================
 @lru_cache(maxsize=None)
-def font_file(kind):
-    pats = {"bold": ["DejaVuSans-Bold.ttf"], "reg": ["DejaVuSans.ttf"],
-            "mono": ["DejaVuSansMono-Bold.ttf", "DejaVuSansMono.ttf"]}[kind]
-    for p in pats + ["*.ttf"]:
+def font_file(bold):
+    pats = (["NotoSansDevanagari-Bold.ttf", "NotoSansDevanagari-SemiBold.ttf"] if bold else []) + \
+           ["NotoSansDevanagari-Regular.ttf", "NotoSansDevanagari*.ttf",
+            "FreeSansBold.ttf" if bold else "FreeSans.ttf", "FreeSans.ttf", "*Devanagari*.ttf"]
+    for p in pats:
         hit = sorted(glob.glob(f"/usr/share/fonts/**/{p}", recursive=True))
         if hit:
             return hit[0]
-    raise RuntimeError("font bhetiyena (fonts-dejavu-core install garnu)")
+    raise RuntimeError("Devanagari font bhetiyena (fonts-noto-core install garnu)")
 
 
 @lru_cache(maxsize=None)
-def FNT(kind, size):
-    return ImageFont.truetype(font_file(kind), int(size * SS))
+def FNT(size, bold=True):
+    f = ImageFont.truetype(font_file(bold), int(size * SS))
+    if bold and "[" in font_file(bold):
+        try:
+            f.set_variation_by_name("Bold")
+        except Exception:
+            pass
+    return f
 
 
 def lerp(c, a):
@@ -147,22 +293,25 @@ def ease(x):
     return 1 - (1 - x) ** 3
 
 
-def ap(t, start, dur=0.5):
-    return ease((t - start) / dur)
+def ap(t, start, dur_=0.5):
+    return ease((t - start) / dur_)
 
 
-def make_bg():
-    im = Image.new("RGB", (W * SS, H * SS), BG)
-    g = Image.new("RGB", im.size, (0, 0, 0))
-    ImageDraw.Draw(g).ellipse([W * SS * 0.1, H * SS * 0.30, W * SS * 0.9, H * SS * 0.62], fill=(16, 30, 52))
-    g = g.filter(ImageFilter.GaussianBlur(120 * SS))
-    return ImageChops.add(im, g)
+def clean(w):
+    return re.sub(r"[^\w]", "", w, flags=re.UNICODE)
 
 
 @lru_cache(maxsize=None)
 def glow_mask(R):
     g = Image.radial_gradient("L").resize((2 * R, 2 * R), Image.BILINEAR)
     return g.point(lambda v: int(255 * max(0.0, 1 - v / 180.0) ** 2))
+
+
+def make_bg():
+    im = Image.new("RGB", (W * SS, H * SS), BG)
+    g = Image.new("RGB", im.size, (0, 0, 0))
+    ImageDraw.Draw(g).ellipse([W * SS * 0.1, H * SS * 0.30, W * SS * 0.9, H * SS * 0.62], fill=(18, 30, 62))
+    return ImageChops.add(im, g.filter(ImageFilter.GaussianBlur(120 * SS)))
 
 
 class Cv:
@@ -174,34 +323,34 @@ class Cv:
         return [(x * SS, y * SS) for x, y in pts]
 
     def line(self, pts, col, a=1.0, w=2):
-        if a <= 0: return
-        self.d.line(self.P(pts), fill=lerp(col, a), width=max(1, int(w * SS)), joint="curve")
+        if a > 0:
+            self.d.line(self.P(pts), fill=lerp(col, a), width=max(1, int(w * SS)), joint="curve")
 
     def circle(self, cx, cy, r, col=None, fill=None, a=1.0, w=2):
-        if a <= 0: return
-        self.d.ellipse([(cx - r) * SS, (cy - r) * SS, (cx + r) * SS, (cy + r) * SS],
-                       outline=lerp(col, a) if col else None,
-                       fill=lerp(fill, a) if fill else None, width=int(w * SS))
+        if a > 0:
+            self.d.ellipse([(cx - r) * SS, (cy - r) * SS, (cx + r) * SS, (cy + r) * SS],
+                           outline=lerp(col, a) if col else None,
+                           fill=lerp(fill, a) if fill else None, width=int(w * SS))
 
     def rrect(self, x0, y0, x1, y1, r, col=None, fill=None, a=1.0, w=2):
-        if a <= 0: return
-        self.d.rounded_rectangle([x0 * SS, y0 * SS, x1 * SS, y1 * SS], radius=r * SS,
-                                 outline=lerp(col, a) if col else None,
-                                 fill=lerp(fill, a) if fill else None, width=int(w * SS))
+        if a > 0:
+            self.d.rounded_rectangle([x0 * SS, y0 * SS, x1 * SS, y1 * SS], radius=r * SS,
+                                     outline=lerp(col, a) if col else None,
+                                     fill=lerp(fill, a) if fill else None, width=int(w * SS))
 
     def arc(self, x0, y0, x1, y1, s, e, col, a=1.0, w=2):
-        if a <= 0: return
-        self.d.arc([x0 * SS, y0 * SS, x1 * SS, y1 * SS], s, e, fill=lerp(col, a), width=int(w * SS))
+        if a > 0:
+            self.d.arc([x0 * SS, y0 * SS, x1 * SS, y1 * SS], s, e, fill=lerp(col, a), width=int(w * SS))
 
-    def text(self, x, y, s, size, kind, col, a=1.0, anchor="la"):
-        if a <= 0 or not s: return
-        self.d.text((x * SS, y * SS), s, font=FNT(kind, size), fill=lerp(col, a), anchor=anchor)
+    def text(self, x, y, s, size, col, a=1.0, anchor="lm", bold=True):
+        if a > 0 and s:
+            self.d.text((x * SS, y * SS), s, font=FNT(size, bold), fill=lerp(col, a), anchor=anchor)
 
     def glow(self, cx, cy, r, col, a=1.0):
-        if a <= 0: return
-        R = int(r * 2.2 * SS)
-        mask = glow_mask(R).point(lambda v: int(v * min(a, 1.0) * 0.55))
-        self.im.paste(col, (int(cx * SS) - R, int(cy * SS) - R), mask)
+        if a > 0:
+            R = int(r * 2.2 * SS)
+            mask = glow_mask(R).point(lambda v: int(v * min(a, 1.0) * 0.55))
+            self.im.paste(col, (int(cx * SS) - R, int(cy * SS) - R), mask)
 
     def arrow(self, x0, y0, x1, y1, col, a=1.0, w=2):
         self.line([(x0, y0), (x1, y1)], col, a, w)
@@ -213,246 +362,296 @@ class Cv:
         return self.im.resize((W, H), Image.BOX)
 
 
+def wrap_text(text, size, maxw, bold=True):
+    f = FNT(size, bold)
+    lines, cur = [], ""
+    for w in text.split():
+        t = (cur + " " + w).strip()
+        if f.getlength(t) <= maxw * SS or not cur:
+            cur = t
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines
+
+
 def draw_icon(cv, kind, cx, cy, col, a):
     if kind == "user":
-        cv.circle(cx, cy - 12, 9, col, a=a, w=2)
-        cv.arc(cx - 17, cy + 2, cx + 17, cy + 36, 180, 360, col, a, 2)
+        cv.circle(cx, cy - 12, 9, col, a=a); cv.arc(cx - 17, cy + 2, cx + 17, cy + 36, 180, 360, col, a)
     elif kind == "phone":
-        cv.rrect(cx - 14, cy - 26, cx + 14, cy + 26, 6, col, a=a, w=2)
-        cv.line([(cx - 5, cy + 19), (cx + 5, cy + 19)], col, a, 2)
+        cv.rrect(cx - 14, cy - 26, cx + 14, cy + 26, 6, col, a=a); cv.line([(cx - 5, cy + 19), (cx + 5, cy + 19)], col, a)
     elif kind == "server":
         for j in range(3):
             y = cy - 26 + j * 18
-            cv.rrect(cx - 24, y, cx + 24, y + 14, 3, col, a=a, w=2)
-            cv.circle(cx - 16, y + 7, 2, fill=col, a=a)
+            cv.rrect(cx - 24, y, cx + 24, y + 14, 3, col, a=a); cv.circle(cx - 16, y + 7, 2, fill=col, a=a)
     elif kind == "db":
         for j in range(3):
-            y = cy - 22 + j * 16
-            cv.arc(cx - 22, y, cx + 22, y + 14, 0, 180, col, a, 2)
-        cv.line([(cx - 22, cy - 15), (cx - 22, cy + 17)], col, a, 2)
-        cv.line([(cx + 22, cy - 15), (cx + 22, cy + 17)], col, a, 2)
-        cv.arc(cx - 22, cy - 22, cx + 22, cy - 8, 0, 360, col, a, 2)
+            cv.arc(cx - 22, cy - 22 + j * 16, cx + 22, cy - 8 + j * 16, 0, 180, col, a)
+        cv.line([(cx - 22, cy - 15), (cx - 22, cy + 17)], col, a); cv.line([(cx + 22, cy - 15), (cx + 22, cy + 17)], col, a)
+        cv.arc(cx - 22, cy - 22, cx + 22, cy - 8, 0, 360, col, a)
     elif kind == "cloud":
-        cv.circle(cx - 10, cy + 2, 12, col, a=a)
-        cv.circle(cx + 6, cy - 6, 15, col, a=a)
-        cv.circle(cx + 16, cy + 6, 10, col, a=a)
+        cv.circle(cx - 10, cy + 2, 12, col, a=a); cv.circle(cx + 6, cy - 6, 15, col, a=a); cv.circle(cx + 16, cy + 6, 10, col, a=a)
     elif kind == "bell":
-        cv.arc(cx - 24, cy - 24, cx + 24, cy + 24, 180, 360, col, a, 2)
-        cv.line([(cx - 28, cy), (cx + 28, cy)], col, a, 2)
-        cv.circle(cx, cy - 27, 3, fill=col, a=a)
+        cv.arc(cx - 24, cy - 24, cx + 24, cy + 24, 180, 360, col, a); cv.line([(cx - 28, cy), (cx + 28, cy)], col, a)
+    elif kind == "building":
+        cv.rrect(cx - 20, cy - 28, cx + 20, cy + 28, 3, col, a=a)
+        for r_ in range(3):
+            for c_ in range(2):
+                cv.rrect(cx - 12 + c_ * 16, cy - 20 + r_ * 16, cx - 6 + c_ * 16, cy - 14 + r_ * 16, 1, col, a=a, w=1)
     else:
-        cv.circle(cx, cy, 24, col, a=a, w=2)
-        cv.text(cx, cy, "API" if kind == "api" else "</>", 15, "mono", col, a, "mm")
+        cv.circle(cx, cy, 24, col, a=a)
+        cv.text(cx, cy, "</>", 14, col, a, "mm")
 
 
-# ================= scene drawers =================
-def d_hero(cv, sc, t, T):
-    a0, a1, a2 = ap(t, 0.1), ap(t, 0.8), ap(t, 1.5)
+# ================= visuals =================
+class Photo:
+    def __init__(self, path):
+        im = Image.open(path).convert("RGB")
+        w, h = im.size
+        sc = max(BW * SS * 1.3 / w, BH * SS * 1.3 / h)
+        self.base = im.resize((int(w * sc), int(h * sc)), Image.LANCZOS)
+        self.mask = Image.new("L", (BW * SS, BH * SS), 0)
+        ImageDraw.Draw(self.mask).rounded_rectangle([0, 0, BW * SS - 1, BH * SS - 1], radius=28 * SS, fill=255)
+
+    def draw(self, cv, p, idx, a):
+        bw, bh = self.base.size
+        z = 1.0 + 0.14 * p
+        cw, ch = BW * SS * 1.3 / z, BH * SS * 1.3 / z
+        ax = [0.5, 0.25, 0.75, 0.5, 0.4][idx % 5]
+        ay = [0.5, 0.4, 0.4, 0.3, 0.7][idx % 5]
+        l, t = (bw - cw) * ax, (bh - ch) * ay
+        view = self.base.crop((int(l), int(t), int(l + cw), int(t + ch))).resize((BW * SS, BH * SS), Image.BILINEAR)
+        if a < 1:
+            view = Image.blend(Image.new("RGB", view.size, BG), view, a)
+        cv.im.paste(view, (BX * SS, BY * SS), self.mask)
+        cv.rrect(BX, BY, BX + BW - 1, BY + BH - 1, 28, (70, 76, 130), a=a, w=2)
+
+
+def v_card(cv, v, t, T):
+    rows = [[str(a), str(b)] for a, b in (v.get("rows") or [])[:3]]
+    head = str(v.get("header") or "")
+    cw = 600
+    x0 = (W - cw) // 2
+    items, h = [], 70
+    for lab, val in rows:
+        vl = wrap_text(val, 38, cw - 80)[:3]
+        items.append((lab, vl))
+        h += 38 + len(vl) * 60 + 34
+    y0 = BY + (BH - h) // 2
+    a0 = ap(t, 0.1)
+    cv.rrect(x0, y0, x0 + cw, y0 + h, 22, fill=(242, 243, 247), a=a0)
+    for i in range(3):
+        cv.circle(x0 + 30 + i * 24, y0 + 30, 6, fill=[(255, 95, 86), (255, 189, 46), (39, 201, 63)][i], a=a0)
+    cv.text(x0 + 110, y0 + 30, head, 22, (110, 115, 135), a0, "lm", bold=False)
+    y = y0 + 70
+    for i, (lab, vl) in enumerate(items):
+        ai = ap(t, 0.4 + 0.5 * i)
+        cv.d.text(((x0 + 40) * SS, (y + 16) * SS), lab, font=FNT(24, False),
+                  fill=tuple(int(242 + (c - 242) * ai) for c in (120, 125, 145)), anchor="lm")
+        y += 38
+        for ln in vl:
+            cv.d.text(((x0 + 40) * SS, (y + 26) * SS), ln, font=FNT(38, True),
+                      fill=tuple(int(242 + (c - 242) * ai) for c in (20, 24, 40)), anchor="lm")
+            y += 60
+        y += 14
+        cv.d.line([((x0 + 40) * SS, y * SS), ((x0 + cw - 40) * SS, y * SS)], fill=(222, 224, 232), width=2 * SS)
+        y += 20
+
+
+def v_stat(cv, v, t, T):
+    a0, a1 = ap(t, 0.1), ap(t, 0.6)
     pulse = 1 + 0.04 * math.sin(t * 3)
-    cv.glow(360, 430, 60, BLUE, a0)
-    cv.circle(360, 430, 78 * pulse, BLUE, a=a0 * 0.35, w=2)
-    cv.circle(360, 430, 62, BLUE, a=a0 * 0.8, w=2)
-    cv.text(360, 430, str(sc.get("big", "")), 44, "bold", WHITE, a0, "mm")
-    tags = (sc.get("tags") or [])[:2]
-    if len(tags) == 2:
-        for i, (word, c) in enumerate(tags):
-            cv.text(310 if i == 0 else 410, 560, str(word).upper(), 15, "mono",
-                    COL.get(c, BLUE), a1, "rm" if i == 0 else "lm")
-        cv.text(360, 560, "·", 18, "mono", GRAY, a1, "mm")
-    cv.text(360, 690, str(sc.get("title", "")).upper(), 34, "bold", WHITE, a2, "mm")
-    cv.text(360, 735, str(sc.get("sub", "")), 18, "reg", GRAY, a2, "mm")
+    cv.glow(360, 430, 100, PURPLE, a0)
+    cv.circle(360, 430, 130 * pulse, PURPLE, a=a0 * 0.3, w=2)
+    cv.circle(360, 430, 110, PURPLE, a=a0 * 0.8, w=2)
+    big = str(v.get("big", ""))
+    size = 76
+    while FNT(size, True).getlength(big) > 190 * SS and size > 30:
+        size -= 4
+    cv.text(360, 430, big, size, WHITE, a0, "mm")
+    for i, ln in enumerate(wrap_text(str(v.get("label", "")), 30, 560)[:2]):
+        cv.text(360, 620 + i * 48, ln, 30, GRAY, a1, "mm", bold=False)
 
 
-def d_flow(cv, sc, t, T):
-    nodes, edges, back = sc["nodes"], sc["edges"], sc.get("back")
+def v_flow(cv, v, t, T):
+    nodes, edges = v["nodes"], v["edges"]
     n = len(nodes)
-    S = n + (n - 1) + (1 if back else 0)
-    st = lambda i: 0.3 + (T * 0.72) * i / S
-    if sc.get("top"):
-        a = ap(t, 0.1)
-        cv.text(360, 190, str(sc["top"]).upper(), 17, "mono", BLUE, a, "mm")
-        cv.line([(60, 225), (660, 225)], DGRAY, a, 1)
-    top, bot = (380, 820) if n == 2 else (330, 900)
+    S = 2 * n - 1
+    st = lambda i: 0.3 + (T * 0.7) * i / S
+    top, bot = (350, 700) if n == 2 else (310, 760)
     ys = [top + (bot - top) * i / (n - 1) for i in range(n)]
-    X = 150
+    X = 140
     idx = 0
     for i, nd in enumerate(nodes):
         a = ap(t, st(idx)); idx += 1
-        col = COL.get(nd.get("color", "white"), WHITE)
-        if col == ORANGE:
-            cv.glow(X, ys[i], 40, ORANGE, a)
+        col = ORANGE if i == n - 1 else WHITE
         draw_icon(cv, nd.get("icon", "code"), X, ys[i], col, a)
-        cv.text(215, ys[i] - 8, str(nd.get("label", "")).upper(), 26, "bold", col if col != BLUE else WHITE, a, "ls")
-        cv.text(215, ys[i] + 26, str(nd.get("sub", "")), 17, "reg", GRAY, a, "ls")
+        cv.text(205, ys[i] - 12, str(nd.get("label", "")), 30, col, a, "lm")
+        cv.text(205, ys[i] + 24, str(nd.get("sub", "")), 20, GRAY, a, "lm", bold=False)
         if i < n - 1:
             a2 = ap(t, st(idx)); idx += 1
             y0, y1 = ys[i] + 44, ys[i + 1] - 44
             cv.arrow(X, y0, X, y0 + (y1 - y0) * a2, DGRAY, 1, 2)
-            cv.text(X + 22, (y0 + y1) / 2, edges[i], 16, "mono", ORANGE if i % 2 == 0 else BLUE, a2, "lm")
-    if back:
-        a = ap(t, st(idx))
-        xr, xs = 625, 565
-        yl, yf = ys[-1], ys[0] + 6
-        cv.line([(xs, yl), (xr, yl), (xr, yf + (yl - yf) * (1 - a))], GREEN, 1, 2)
-        if a > 0.98:
-            cv.arrow(xr, yf + 14, xs, yf, GREEN, 1, 2)
-        cv.text(xr - 18, (yl + yf) / 2, str(back), 16, "mono", GREEN, a, "rm")
-    # travelling dot
+            cv.text(X + 22, (y0 + y1) / 2, edges[i], 20, ORANGE if i % 2 == 0 else BLUE, a2, "lm")
     if t > st(S - 1) + 0.6:
-        c = (t - st(S - 1) - 0.6) % (3.0 if back else 1.6)
-        if c < 1.5 or not back:
-            f = min(1.0, c / 1.4)
-            y = ys[0] + 44 + (ys[-1] - ys[0] - 88) * f
-            cv.glow(X, y, 8, ORANGE, 1); cv.circle(X, y, 4, fill=ORANGE)
-        else:
-            f = (c - 1.5) / 1.4
-            yl, yf = ys[-1], ys[0] + 6
-            if f < 0.2:
-                x, y = 565 + 60 * f / 0.2, yl
-            elif f < 0.85:
-                x, y = 625, yl + (yf - yl) * (f - 0.2) / 0.65
-            else:
-                x, y = 625 - 60 * (f - 0.85) / 0.15, yf
-            cv.glow(x, y, 8, GREEN, 1); cv.circle(x, y, 4, fill=GREEN)
+        f = ((t - st(S - 1) - 0.6) % 1.6) / 1.4
+        y = ys[0] + 44 + (ys[-1] - ys[0] - 88) * min(f, 1.0)
+        cv.glow(X, y, 8, ORANGE, 1); cv.circle(X, y, 4, fill=ORANGE)
 
 
-def d_list(cv, sc, t, T):
-    items = sc["items"]
-    a = ap(t, 0.1)
-    cv.text(360, 350, str(sc.get("head", "")).upper(), 15, "mono", GRAY, a, "mm")
-    cv.text(360, 395, str(sc.get("title", "")).upper(), 28, "bold", WHITE, a, "mm")
-    for i, it in enumerate(items):
-        ai = ap(t, 0.5 + (T * 0.7) * i / len(items))
-        y = 500 + i * 120
-        cv.circle(95, y, 15, GREEN, a=ai, w=2)
-        cv.line([(88, y), (93, y + 6), (103, y - 6)], GREEN, ai, 2)
-        cv.text(135, y - 8, str(it.get("name", "")), 26, "bold", WHITE, ai, "ls")
-        cv.text(135, y + 26, str(it.get("sub", "")), 16, "reg", GRAY, ai, "ls")
-        if i < len(items) - 1:
-            cv.line([(60, y + 58), (660, y + 58)], DGRAY, ai * 0.8, 1)
+# ================= frame composition =================
+def draw_title(cv, heading, accent, t):
+    words = heading.split() or [""]
+    size = 60
+    while True:
+        f = FNT(size, True)
+        sp = f.getlength(" ") / SS
+        tw = sum(f.getlength(w) / SS for w in words) + sp * (len(words) - 1)
+        if tw <= W - 70 or size <= 34:
+            break
+        size -= 4
+    idx = next((i for i, w in enumerate(words) if clean(w) == clean(accent)), len(words) - 1)
+    x = (W - tw) / 2
+    for i, w in enumerate(words):
+        a = ap(t, 0.05 + 0.12 * i, 0.35)
+        cv.text(x, 120 + (1 - a) * 16, w, size, PURPLE if i == idx else WHITE, a, "lm")
+        x += f.getlength(w) / SS + sp
 
 
-def d_outro(cv, sc, t, T):
-    a0, a1 = ap(t, 0.1), ap(t, 0.7)
-    pulse = 1 + 0.05 * math.sin(t * 3)
-    cv.glow(360, 470, 70, ORANGE, a0 * 0.8)
-    cv.circle(360, 470, 92 * pulse, ORANGE, a=a0 * 0.25, w=2)
-    cv.circle(360, 470, 70, ORANGE, a=a0 * 0.8, w=2)
-    cv.text(360, 470, "</>", 40, "mono", ORANGE, a0, "mm")
-    cv.text(360, 690, HANDLE, 42, "bold", WHITE, a1, "mm")
-    cv.text(360, 750, TAGLINE, 15, "mono", BLUE, a1, "mm")
-    cv.text(360, 810, CTA, 18, "reg", GRAY, ap(t, 1.2), "mm")
-
-
-DRAW = {"hero": d_hero, "flow": d_flow, "list": d_list, "outro": d_outro}
-
-
-def draw_chrome(cv, si, n, prog, section):
-    cv.circle(30, 34, 4, fill=BLUE)
-    cv.text(44, 34, CHANNEL, 15, "reg", WHITE, 0.85, "lm")
-    cv.text(W - 30, 34, CATEGORY, 13, "mono", GRAY, 1, "rm")
-    cv.line([(30, 62), (W - 30, 62)], DGRAY, 1, 1)
-    cv.line([(30, 62), (30 + (W - 60) * prog, 62)], BLUE, 1, 3)
-    cv.text(30, 84, f"{si + 1:02d} / {n:02d}  ·  {section}", 14, "mono", GRAY, 1, "lm")
-
-
-def wrap(kind, size, text, maxw):
-    f = FNT(kind, size)
-    lines, cur = [], ""
+def layout_caption(text):
+    f = FNT(40, True)
+    sp = f.getlength(" ")
+    lines, cur, cw_ = [], [], 0
     for w in text.split():
-        tt = (cur + " " + w).strip()
-        if f.getlength(tt) <= maxw * SS or not cur:
-            cur = tt
+        wl = f.getlength(w)
+        add = wl if not cur else sp + wl
+        if cur and cw_ + add > (W - 100) * SS:
+            lines.append((cur, cw_)); cur, cw_ = [w], wl
         else:
-            lines.append(cur); cur = w
-    if cur: lines.append(cur)
-    return lines
+            cur.append(w); cw_ += add
+    if cur:
+        lines.append((cur, cw_))
+    lh = 72
+    top = 965 - (len(lines) - 1) * lh / 2
+    pos = []
+    for li, (ws, tw) in enumerate(lines):
+        x, y = (W * SS - tw) / 2 / SS, top + li * lh
+        for w in ws:
+            pos.append((w, x, y))
+            x += (f.getlength(w) + sp) / SS
+    return pos
 
 
-def draw_caption(cv, text):
-    lines = wrap("reg", 28, text, W - 90)
-    y = 1170 - (len(lines) - 1) * 20
-    for ln in lines:
-        cv.text(360, y, ln, 28, "reg", WHITE, 1, "mm")
-        y += 40
+def draw_caption(cv, pos, keys, k):
+    for i, (w, x, y) in enumerate(pos):
+        key = clean(w) in keys
+        col = (PURPLE if key else WHITE) if i <= k else (PURPLE_DIM if key else DIM)
+        cv.text(x, y, w, 40, col, 1, "lm")
 
 
-# ================= audio / video =================
-async def _tts(text, out):
-    await edge_tts.Communicate(text, VOICE, rate="+8%").save(out)
-
-
-def tts(text, out):
-    for i in range(3):
-        try:
-            asyncio.run(_tts(text, out))
-            if os.path.getsize(out) > 1000:
-                return
-        except Exception as e:
-            print("tts retry", i, e)
-    raise RuntimeError("edge-tts failed")
-
-
-def dur(path):
-    return float(sh(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                     "-of", "csv=p=0", path]).strip())
-
-
-def build_video(scenes):
-    os.makedirs("work", exist_ok=True)
-    PAD, wavs, timeline = 0.3, [], []   # timeline: (scene_idx, beat_idx, start, end)
-    clock = 0.0
-    for si, sc in enumerate(scenes):
-        sc["start"] = clock
-        for bi, b in enumerate(sc["beats"]):
-            mp3, wav = f"work/s{si}_{bi}.mp3", f"work/s{si}_{bi}.wav"
-            tts(b["say"], mp3)
-            sh(["ffmpeg", "-y", "-i", mp3, "-ar", "44100", "-ac", "2", "-af", f"apad=pad_dur={PAD}", wav])
-            d = dur(wav)
-            wavs.append(wav)
-            timeline.append((si, bi, clock, clock + d))
-            clock += d
-        sc["end"] = clock
-    total = clock
-    with open("work/audio.txt", "w") as f:
-        for w in wavs:
-            f.write(f"file '{os.path.basename(w)}'\n")
-    sh(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "work/audio.txt", "-c", "copy", "work/voice.wav"])
-
+def build_video(scenes, photo_path, voice, bounds):
     bg = make_bg()
+    photo = Photo(photo_path) if photo_path else None
     n = len(scenes)
-    out_name = "final.mp4"
+    for i, sc in enumerate(scenes):
+        sc["pos"] = layout_caption(sc["say"])
+        sc["keysset"] = {clean(w) for k in (sc.get("keys") or []) for w in str(k).split()}
+        sc["wts"] = [len(clean(w)) + 1 for w, _, _ in sc["pos"]]
+    total = bounds[-1]
     ff = subprocess.Popen(
-        ["ffmpeg", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS),
-         "-i", "-", "-i", "work/voice.wav", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
-         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-shortest", out_name],
+        ["ffmpeg", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
+         "-i", voice, "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
+         "-c:a", "aac", "-b:a", "160k", "-shortest", "final.mp4"],
         stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    frames = int(total * FPS) + 1
-    for fi in range(frames):
+    for fi in range(int(total * FPS)):
         now = fi / FPS
-        si = next((s for s in range(n) if scenes[s]["start"] <= now < scenes[s]["end"]), n - 1)
+        si = min(bisect.bisect_right(bounds, now) - 1, n - 1)
         sc = scenes[si]
-        T = sc["end"] - sc["start"]
-        t = min(now - sc["start"], T)
-        beat = next((b for (s, b, a, e) in timeline if s == si and a <= now < e), len(sc["beats"]) - 1)
+        s0, s1 = bounds[si], bounds[si + 1]
+        T, t = s1 - s0, now - s0
         cv = Cv(bg)
-        draw_chrome(cv, si, n, (si + t / T) / n, sc["section"])
-        DRAW[sc["type"]](cv, sc, t, T)
-        draw_caption(cv, sc["beats"][beat]["caption"])
+        draw_title(cv, sc.get("heading") or "", sc.get("accent") or "", t)
+        v = sc["visual"]
+        if v["type"] == "photo":
+            photo.draw(cv, min(t / T, 1.0), si, ap(t, 0.0, 0.3))
+        elif v["type"] == "card":
+            v_card(cv, v, t, T)
+        elif v["type"] == "stat":
+            v_stat(cv, v, t, T)
+        else:
+            v_flow(cv, v, t, T)
+        sp = max(T - (0.35 if si < n - 1 else 0.6), 0.5)
+        p = min(max(t / sp, 0.0), 0.999)
+        acc, tot, k = 0.0, sum(sc["wts"]), 0
+        for j, wt in enumerate(sc["wts"]):
+            acc += wt / tot
+            if p < acc:
+                k = j
+                break
+            k = j
+        draw_caption(cv, sc["pos"], sc["keysset"], k)
+        cv.text(W / 2, 1235, CHANNEL, 22, (62, 70, 104), 1, "mm", bold=False)
         ff.stdin.write(cv.out().tobytes())
     ff.stdin.close()
     if ff.wait() != 0:
         raise RuntimeError("ffmpeg encode failed")
-    return out_name
+    return "final.mp4"
+
+
+# ================= thumbnail =================
+def make_thumb(photo_path, l1, l2, out="thumb.jpg"):
+    TW, TH = 1280, 720
+    if photo_path:
+        img = ImageOps.fit(Image.open(photo_path).convert("RGB"), (TW, TH), method=Image.LANCZOS)
+    else:
+        img = Image.new("RGB", (TW, TH), (14, 20, 48))
+    grad = Image.linear_gradient("L").rotate(90).resize((TW, TH))      # left dark -> right light
+    grad = grad.point(lambda v: int(230 - v * 0.62))
+    img = Image.composite(Image.new("RGB", (TW, TH), (4, 6, 16)), img, grad)
+    d = ImageDraw.Draw(img)
+
+    def F2(sz):
+        f = ImageFont.truetype(font_file(True), sz)
+        if "[" in font_file(True):
+            try: f.set_variation_by_name("Bold")
+            except Exception: pass
+        return f
+    d.rounded_rectangle([50, 50, 270, 120], radius=14, fill=(210, 22, 44))
+    d.text((160, 85), "ताजा खबर", font=F2(38), fill="white", anchor="mm")
+    size = 104
+    def lines_for(text, sz):
+        f = F2(sz); out_, cur = [], ""
+        for w in text.split():
+            t_ = (cur + " " + w).strip()
+            if f.getlength(t_) <= 780 or not cur: cur = t_
+            else: out_.append(cur); cur = w
+        if cur: out_.append(cur)
+        return out_
+    while size > 52 and (len(lines_for(l1, size)) + len(lines_for(l2, size))) * size * 1.35 > 500:
+        size -= 6
+    y = 170
+    for ln in lines_for(l1, size):
+        d.text((54, y), ln, font=F2(size), fill=(255, 255, 255), anchor="lt",
+               stroke_width=3, stroke_fill=(0, 0, 0)); y += int(size * 1.35)
+    for ln in lines_for(l2, size):
+        d.text((54, y), ln, font=F2(size), fill=(255, 214, 10), anchor="lt",
+               stroke_width=3, stroke_fill=(0, 0, 0)); y += int(size * 1.35)
+    d.text((54, TH - 50), CHANNEL, font=F2(34), fill=(235, 235, 245), anchor="lm")
+    q = 90
+    img.save(out, "JPEG", quality=q)
+    while os.path.getsize(out) > 1_900_000 and q > 50:
+        q -= 10
+        img.save(out, "JPEG", quality=q)
+    return out
 
 
 # ================= YouTube =================
 def yt_token():
     r = requests.post("https://oauth2.googleapis.com/token", data={
-        "client_id": os.environ["YT_CLIENT_ID"],
-        "client_secret": os.environ["YT_CLIENT_SECRET"],
-        "refresh_token": os.environ["YT_REFRESH_TOKEN"],
-        "grant_type": "refresh_token"}, timeout=30)
+        "client_id": os.environ["YT_CLIENT_ID"], "client_secret": os.environ["YT_CLIENT_SECRET"],
+        "refresh_token": os.environ["YT_REFRESH_TOKEN"], "grant_type": "refresh_token"}, timeout=30)
     if r.status_code != 200:
         raise RuntimeError(f"YouTube token error: {r.text}")
     return r.json()["access_token"]
@@ -460,37 +659,54 @@ def yt_token():
 
 def upload(path, title, desc):
     meta = {"snippet": {"title": (title + " #Shorts")[:95], "description": desc,
-                        "tags": ["coding", "programming", "beginners", "shorts"], "categoryId": "27"},
+                        "tags": ["Nepal", "Nepali News", "Shorts"], "categoryId": "25"},
             "status": {"privacyStatus": PRIVACY, "selfDeclaredMadeForKids": False}}
     B = "xxBOUNDARYxx"
     body = (f"--{B}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"
-            f"{json.dumps(meta, ensure_ascii=False)}\r\n--{B}\r\n"
-            f"Content-Type: video/mp4\r\n\r\n").encode("utf-8") \
+            f"{json.dumps(meta, ensure_ascii=False)}\r\n--{B}\r\nContent-Type: video/mp4\r\n\r\n").encode("utf-8") \
         + open(path, "rb").read() + f"\r\n--{B}--".encode()
+    tok = yt_token()
     r = requests.post(
         "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=multipart&part=snippet,status",
-        headers={"Authorization": f"Bearer {yt_token()}",
-                 "Content-Type": f"multipart/related; boundary={B}"},
+        headers={"Authorization": f"Bearer {tok}", "Content-Type": f"multipart/related; boundary={B}"},
         data=body, timeout=900)
     print("YouTube:", r.status_code, r.text[:300])
     if r.status_code != 200:
         raise RuntimeError("YouTube upload failed")
+    return r.json()["id"], tok
+
+
+def set_thumbnail(video_id, tok, path):
+    try:
+        r = requests.post(
+            f"https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId={video_id}&uploadType=media",
+            headers={"Authorization": f"Bearer {tok}", "Content-Type": "image/jpeg"},
+            data=open(path, "rb").read(), timeout=120)
+        print("Thumbnail:", r.status_code, r.text[:300])
+    except Exception as e:
+        print("Thumbnail error:", e)
 
 
 def main():
+    print("raqm:", features.check("raqm"))
+    os.makedirs("work", exist_ok=True)
     posted = load_posted()
-    topic = pick_topic(posted)
-    if not topic:
-        raise SystemExit("Sabai topic sakiyo. topics.txt ma naya topic thapnu.")
-    print("Topic:", topic)
-    data = make_script(topic)
+    news = pick_news(posted)
+    if not news:
+        raise SystemExit("Naya samachar bhetiyena")
+    print("News:", news["title"])
+    photo = get_image(news["link"], "work/photo.jpg")
+    data = make_script(news, bool(photo))
     if not data:
         raise SystemExit("Gemini le script banauna sakena (upar ko status/body herne)")
-    video = build_video(data["scenes"])
-    upload(video, data.get("title") or topic, f"{topic}\n\n#coding #programming #beginners #shorts")
-    if not os.environ.get("TOPIC", "").strip():
-        posted.append(topic)
-        json.dump(posted[-300:], open("posted.json", "w"), ensure_ascii=False)
+    voice, bounds = make_voice(data["scenes"])
+    video = build_video(data["scenes"], photo, voice, bounds)
+    th = data.get("thumb") or {}
+    thumb = make_thumb(photo, str(th.get("l1") or news["title"]), str(th.get("l2") or ""))
+    vid, tok = upload(video, data.get("title") or news["title"], news["title"] + "\n\n" + news["link"])
+    set_thumbnail(vid, tok, thumb)
+    posted.append(news["link"])
+    json.dump(posted[-300:], open("posted.json", "w"), ensure_ascii=False)
 
 
 if __name__ == "__main__":
