@@ -1,25 +1,37 @@
-import os, re, io, json, glob, math, bisect, base64, asyncio, subprocess
-import xml.etree.ElementTree as ET
+import os, re, io, json, glob, math, bisect, base64, asyncio, subprocess, wave, random
+from array import array
 from functools import lru_cache
 import requests
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageFilter, ImageChops, features
 from gemini_helper import gemini_json
 
 # ================= settings =================
-CHANNEL = os.environ.get("CHANNEL_NAME", "Ron News Nepal")
+CHANNEL = os.environ.get("CHANNEL_NAME", "Swasthya Gyan")
+HANDLE = os.environ.get("HANDLE", "@mychannel")
+TAGLINE = os.environ.get("TAGLINE", "SIMPLE HEALTH EXPLAINERS")
+CTA = os.environ.get("CTA", "सरल स्वास्थ्य जानकारीका लागि फलो गर्नुहोस्")
 PRIVACY = os.environ.get("UPLOAD_PRIVACY", "private") or "private"
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-TTS_VOICE = os.environ.get("TTS_VOICE", "Orus").strip() or "Orus"      # Gemini voice
+TTS_VOICE = os.environ.get("TTS_VOICE", "Kore").strip() or "Kore"      # Gemini voice
 EDGE_VOICE = os.environ.get("EDGE_VOICE", "ne-NP-HemkalaNeural").strip() or "ne-NP-HemkalaNeural"
-FEEDS = ["https://www.onlinekhabar.com/feed", "https://www.setopati.com/feed"]
-UA = {"User-Agent": "Mozilla/5.0"}
 
 W, H, SS, FPS = 720, 1280, 2, 30
 BG = (6, 10, 22)
 WHITE, GRAY, DIM = (240, 243, 250), (130, 142, 165), (74, 82, 112)
 PURPLE, PURPLE_DIM = (122, 130, 255), (60, 66, 130)
 ORANGE, GREEN, BLUE, DGRAY = (245, 166, 35), (56, 200, 110), (64, 168, 240), (52, 66, 90)
-BX, BY, BW, BH = 40, 230, 640, 530
+RED, PINK, LBLUE, GOLD = (236, 72, 96), (244, 143, 177), (110, 190, 255), (255, 200, 60)
+GREEN2, ORANGE2, WHITE2 = (70, 200, 120), (245, 150, 60), (245, 247, 252)
+TRANS = 0.5          # transition seconds
+
+DEFAULT_TOPICS = [
+    "Pani kati piune?", "Nidra ko mahatwa", "Mutu (Heart) lai kasari surakshit rakhne",
+    "Blood pressure bhaneko k ho?", "Cholesterol k ho?", "Diabetes (Madhumeha) k ho?",
+    "Vitamin D ko kamjori", "Kidney (Mrigaula) lai kasari surakshit rakhne", "Pet ma gas kina huncha?",
+    "Stress le sharir ma k garchha?", "Aankha ko swasthya", "Daant ko hepchaha",
+    "Byayam ko fayda", "Hawa pradushan le fokso ma k garchha?", "Protein k ho?",
+    "Chini dherai khada k huncha?", "Haat dhune ko mahatwa", "Dimag (Brain) lai tej banaune tarika",
+]
 
 
 def sh(cmd):
@@ -35,7 +47,7 @@ def dur(path):
                      "-of", "csv=p=0", path]).strip())
 
 
-# ================= news =================
+# ================= topic + script =================
 def load_posted():
     try:
         return json.load(open("posted.json"))
@@ -43,62 +55,49 @@ def load_posted():
         return []
 
 
-def pick_news(posted):
-    for url in FEEDS:
-        try:
-            root = ET.fromstring(requests.get(url, headers=UA, timeout=30).content)
-        except Exception as e:
-            print("feed error", url, e)
-            continue
-        for it in root.iter("item"):
-            link = (it.findtext("link") or "").strip()
-            if not link or link in posted:
-                continue
-            title = (it.findtext("title") or "").strip()
-            desc = re.sub(r"<[^>]+>", " ", it.findtext("description") or "").strip()
-            return {"title": title, "desc": desc[:1200], "link": link}
+def pick_topic(posted):
+    t = os.environ.get("TOPIC", "").strip()
+    if t:
+        return t
+    topics = DEFAULT_TOPICS
+    if os.path.exists("topics.txt"):
+        topics = [x.strip() for x in open("topics.txt", encoding="utf-8") if x.strip()]
+    for x in topics:
+        if x not in posted:
+            return x
     return None
 
 
-def get_image(link, out):
-    try:
-        html = requests.get(link, headers=UA, timeout=30).text
-        m = re.search(r'property=["\']og:image["\'][^>]*content=["\']([^"\']+)', html) \
-            or re.search(r'content=["\']([^"\']+)["\'][^>]*property=["\']og:image', html)
-        if not m:
-            return None
-        open(out, "wb").write(requests.get(m.group(1), headers=UA, timeout=30).content)
-        Image.open(out).verify()
-        return out
-    except Exception as e:
-        print("image error", e)
-        return None
+ICONS = "heart|lungs|brain|stomach|drop|apple|pill|eye|tooth|moon|sun|bone|shield|user"
 
 
-# ================= script (Gemini) =================
-def make_script(news, has_photo):
-    prompt = f"""तिमी नेपाली समाचारको YouTube Shorts स्क्रिप्ट लेखक हौ। तल दिइएको समाचारमा मात्र आधारित भएर
-शुद्ध औपचारिक नेपालीमा करिब ६० सेकेन्डको भिडियो स्क्रिप्ट लेख।
+def make_script(topic):
+    prompt = f"""तिमी नेपाली भाषामा मानव स्वास्थ्य सम्बन्धी YouTube Shorts (करिब ६० सेकेन्ड) को स्क्रिप्ट लेखक हौ।
+विषय: "{topic}"
+
+सुरक्षा नियम: WHO जस्ता संस्थाले मान्ने सामान्य, प्रमाणित जानकारी मात्र लेख। रोग पहिचान, औषधिको नाम/मात्रा,
+उपचारको दाबी नगर्ने। अन्तिम दृश्यमा "समस्या भए डाक्टरसँग सल्लाह लिनुहोस्" भन्ने।
 
 केवल JSON फर्काऊ:
 {{"title": "YouTube शीर्षक (नेपाली, ६० अक्षर भित्र)",
-  "thumb": {{"l1": "थम्बनेलको पहिलो पङ्क्ति (३-४ शब्द)", "l2": "दोस्रो पङ्क्ति, जोड दिने शब्द (२-३ शब्द)"}},
+  "thumb": {{"l1": "थम्बनेलको पहिलो पङ्क्ति (२-३ शब्द)", "l2": "दोस्रो पङ्क्ति (२-३ शब्द)", "icon": "{ICONS}"}},
   "scenes": [{{"heading": "", "accent": "", "say": "", "keys": [], "visual": {{}}}}]}}
 
 नियम:
-- ७ वटा दृश्य। सबै "say" जोड्दा १३०-१५० शब्द। प्रत्येक "say" १-२ वाक्य (२२ शब्द भित्र), तथ्य मात्र, अनुमान नगर्ने।
-- पहिलो दृश्यले मुख्य कुरा भन्ने, अन्तिम दृश्यमा सारांश।
+- ८ वटा दृश्य। सबै "say" जोड्दा १३०-१५० शब्द। प्रत्येक "say" १-२ सरल वाक्य (२० शब्द भित्र), शुद्ध नेपाली।
+- पहिलो दृश्य "icon" ले विषय परिचय गर्ने, अन्तिम दृश्य "outro" हुने (say ले धन्यवाद, डाक्टरको सल्लाह र फलोको आग्रह गर्ने)।
 - "heading": २-३ शब्दको छोटो शीर्षक, "accent": heading को एउटा शब्द।
 - "keys": "say" मा भएका १-३ मुख्य शब्द (हुबहु उही रूपमा)।
 - "visual" यीमध्ये एक:
-  {{"type":"photo"}}  (समाचारको फोटो; {"यो उपलब्ध छ" if has_photo else "यो प्रयोग नगर्ने"})
-  {{"type":"card","header":"छोटो नाम","rows":[["लेबल","मान"], ...]}}  (बढीमा ३ पङ्क्ति, समाचारमा भएका तथ्य मात्र)
-  {{"type":"stat","big":"मुख्य सङ्ख्या वा शब्द","label":"के को सङ्ख्या"}}
-  {{"type":"flow","nodes":[{{"label":"","sub":"","icon":"user|phone|server|db|cloud|bell|code|building"}}],"edges":["छोटो लेबल"]}} (२-३ node, edges = node-१ वटा)
-- कम्तीमा २ दृश्यमा card वा stat राख। समाचारमा नभएको कुरा कहिल्यै नलेख्ने।
-
-समाचार शीर्षक: {news['title']}
-विवरण: {news['desc']}"""
+  {{"type":"icon","icon":"{ICONS}","sub":"छोटो उपशीर्षक"}}
+  {{"type":"flow","nodes":[{{"label":"","sub":"","icon":"{ICONS}"}}],"edges":["छोटो लेबल"]}}  (२-३ node, edges = node-१ वटा)
+  {{"type":"list","head":"छोटो शीर्षक","items":[{{"name":"","sub":""}}]}}  (२-४ वटा सुझाव)
+  {{"type":"stat","big":"मुख्य सङ्ख्या/शब्द","label":"के को सङ्ख्या","icon":"{ICONS}"}}
+  {{"type":"card","header":"छोटो नाम","rows":[["लेबल","मान"]]}}  (बढीमा ३ पङ्क्ति)
+  {{"type":"chart","title":"","items":[["लेबल", सङ्ख्या]]}}  (२-४ वटा, सङ्ख्या मात्र)
+  {{"type":"ecg","value":"७२","label":"धड्कन प्रति मिनेट"}}  (मुटु/नाडी सम्बन्धी भए मात्र)
+  {{"type":"outro"}}
+- कम्तीमा ४ फरक प्रकारका visual प्रयोग गर। सङ्ख्या/तथ्य सामान्य मान्य जानकारी मात्र हुनुपर्छ।"""
     data = gemini_json(prompt)
     if not data or not data.get("scenes"):
         return None
@@ -109,12 +108,6 @@ def make_script(news, has_photo):
         t = v.get("type")
         if not say:
             continue
-        if t == "photo" and not has_photo:
-            t = None
-        if t == "card" and not v.get("rows"):
-            t = None
-        if t == "stat" and not v.get("big"):
-            t = None
         if t == "flow":
             nodes = (v.get("nodes") or [])[:3]
             if len(nodes) < 2:
@@ -123,14 +116,31 @@ def make_script(news, has_photo):
                 edges = list(v.get("edges") or [])[:len(nodes) - 1]
                 edges += [""] * (len(nodes) - 1 - len(edges))
                 v["nodes"], v["edges"] = nodes, edges
-        if t not in ("photo", "card", "stat", "flow"):
-            t = "photo" if has_photo else "stat"
-            v = {"type": t, "big": sc.get("heading") or "समाचार", "label": ""}
+        if t == "list" and not v.get("items"):
+            t = None
+        if t == "stat" and not v.get("big"):
+            t = None
+        if t == "card" and not v.get("rows"):
+            t = None
+        if t == "chart":
+            try:
+                v["items"] = [[str(a), float(b)] for a, b in (v.get("items") or [])[:4]]
+            except Exception:
+                v["items"] = []
+            if len(v["items"]) < 2:
+                t = None
+        if t == "ecg" and not v.get("value"):
+            t = None
+        if t not in ("icon", "flow", "list", "stat", "card", "chart", "ecg", "outro"):
+            t = "icon"
+            v = {"icon": "heart", "sub": ""}
         v["type"] = t
         sc["visual"], sc["say"] = v, say
         scenes.append(sc)
     if len(scenes) < 3:
         return None
+    if scenes[-1]["visual"]["type"] != "outro":
+        scenes[-1]["visual"] = {"type": "outro"}
     data["scenes"] = scenes
     return data
 
@@ -157,8 +167,8 @@ def gemini_tts(text, out_wav):
     """Ek call ma pura narration. Safal bhayo bhane True."""
     if not GEMINI_KEY:
         return False
-    prompt = ("Read the following in a clear, confident, natural Nepali news-presenter voice, "
-              "at a brisk but pleasant pace, with short natural pauses between sentences:\n\n" + text)
+    prompt = ("Read the following in a warm, calm, trustworthy Nepali presenter voice, "
+              "at a clear and pleasant pace, with short natural pauses between sentences:\n\n" + text)
     body = {"contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"responseModalities": ["AUDIO"],
                                  "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": TTS_VOICE}}}}}
@@ -260,6 +270,52 @@ def make_voice(scenes):
     return edge_voice(scenes)
 
 
+# ================= sound effects (pure python) =================
+SR = 44100
+
+
+def synth_whoosh(d=0.62):
+    n, lp, rnd, out = int(SR * d), 0.0, random.Random(7), []
+    for i in range(n):
+        t = i / n
+        alpha = 0.015 + 0.42 * math.sin(math.pi * t) ** 1.6
+        env = math.sin(math.pi * t) ** 2
+        lp += alpha * (rnd.uniform(-1, 1) - lp)
+        out.append(lp * env)
+    m = max(abs(x) for x in out) or 1.0
+    return [x / m * 0.8 for x in out]
+
+
+def synth_pop(d=0.16):
+    n, out, ph = int(SR * d), [], 0.0
+    for i in range(n):
+        t = i / SR
+        f = 900 * math.exp(-t * 14) + 260
+        ph += 2 * math.pi * f / SR
+        out.append(math.sin(ph) * math.exp(-t * 26) * 0.7)
+    return out
+
+
+def build_sfx(events, total, path):
+    """events: [(time_sec, 'whoosh'|'pop', gain)]"""
+    n = int((total + 1) * SR)
+    mix = [0.0] * n
+    banks = {"whoosh": synth_whoosh(), "pop": synth_pop()}
+    for t, kind, g in events:
+        s = int(max(t, 0) * SR)
+        for i, x in enumerate(banks[kind]):
+            if s + i >= n:
+                break
+            mix[s + i] += x * g
+    pcm = array("h")
+    for x in mix:
+        v = int(max(-1.0, min(1.0, x)) * 32000)
+        pcm.append(v); pcm.append(v)
+    with wave.open(path, "wb") as w:
+        w.setnchannels(2); w.setsampwidth(2); w.setframerate(SR)
+        w.writeframes(pcm.tobytes())
+
+
 # ================= drawing toolkit =================
 @lru_cache(maxsize=None)
 def font_file(bold):
@@ -319,6 +375,12 @@ class Cv:
         self.im = bg.copy()
         self.d = ImageDraw.Draw(self.im)
 
+    @classmethod
+    def wrap(cls, im):
+        o = cls.__new__(cls)
+        o.im, o.d = im, ImageDraw.Draw(im)
+        return o
+
     def P(self, pts):
         return [(x * SS, y * SS) for x, y in pts]
 
@@ -332,15 +394,19 @@ class Cv:
                            outline=lerp(col, a) if col else None,
                            fill=lerp(fill, a) if fill else None, width=int(w * SS))
 
+    def ellipse(self, cx, cy, rx, ry, fill, a=1.0):
+        if a > 0:
+            self.d.ellipse([(cx - rx) * SS, (cy - ry) * SS, (cx + rx) * SS, (cy + ry) * SS], fill=lerp(fill, a))
+
+    def poly(self, pts, fill, a=1.0):
+        if a > 0:
+            self.d.polygon(self.P(pts), fill=lerp(fill, a))
+
     def rrect(self, x0, y0, x1, y1, r, col=None, fill=None, a=1.0, w=2):
         if a > 0:
             self.d.rounded_rectangle([x0 * SS, y0 * SS, x1 * SS, y1 * SS], radius=r * SS,
                                      outline=lerp(col, a) if col else None,
                                      fill=lerp(fill, a) if fill else None, width=int(w * SS))
-
-    def arc(self, x0, y0, x1, y1, s, e, col, a=1.0, w=2):
-        if a > 0:
-            self.d.arc([x0 * SS, y0 * SS, x1 * SS, y1 * SS], s, e, fill=lerp(col, a), width=int(w * SS))
 
     def text(self, x, y, s, size, col, a=1.0, anchor="lm", bold=True):
         if a > 0 and s:
@@ -377,69 +443,166 @@ def wrap_text(text, size, maxw, bold=True):
     return lines
 
 
-def draw_icon(cv, kind, cx, cy, col, a):
-    if kind == "user":
-        cv.circle(cx, cy - 12, 9, col, a=a); cv.arc(cx - 17, cy + 2, cx + 17, cy + 36, 180, 360, col, a)
-    elif kind == "phone":
-        cv.rrect(cx - 14, cy - 26, cx + 14, cy + 26, 6, col, a=a); cv.line([(cx - 5, cy + 19), (cx + 5, cy + 19)], col, a)
-    elif kind == "server":
-        for j in range(3):
-            y = cy - 26 + j * 18
-            cv.rrect(cx - 24, y, cx + 24, y + 14, 3, col, a=a); cv.circle(cx - 16, y + 7, 2, fill=col, a=a)
-    elif kind == "db":
-        for j in range(3):
-            cv.arc(cx - 22, cy - 22 + j * 16, cx + 22, cy - 8 + j * 16, 0, 180, col, a)
-        cv.line([(cx - 22, cy - 15), (cx - 22, cy + 17)], col, a); cv.line([(cx + 22, cy - 15), (cx + 22, cy + 17)], col, a)
-        cv.arc(cx - 22, cy - 22, cx + 22, cy - 8, 0, 360, col, a)
-    elif kind == "cloud":
-        cv.circle(cx - 10, cy + 2, 12, col, a=a); cv.circle(cx + 6, cy - 6, 15, col, a=a); cv.circle(cx + 16, cy + 6, 10, col, a=a)
-    elif kind == "bell":
-        cv.arc(cx - 24, cy - 24, cx + 24, cy + 24, 180, 360, col, a); cv.line([(cx - 28, cy), (cx + 28, cy)], col, a)
-    elif kind == "building":
-        cv.rrect(cx - 20, cy - 28, cx + 20, cy + 28, 3, col, a=a)
-        for r_ in range(3):
-            for c_ in range(2):
-                cv.rrect(cx - 12 + c_ * 16, cy - 20 + r_ * 16, cx - 6 + c_ * 16, cy - 14 + r_ * 16, 1, col, a=a, w=1)
+# ---------- organ / health icons (flat, filled) ----------
+def draw_icon(cv, kind, cx, cy, a=1.0, s=1.0):
+    def circ(dx, dy, r, col): cv.circle(cx + dx * s, cy + dy * s, r * s, fill=col, a=a)
+    def ell(dx, dy, rx, ry, col): cv.ellipse(cx + dx * s, cy + dy * s, rx * s, ry * s, col, a)
+    def poly(pts, col): cv.poly([(cx + x * s, cy + y * s) for x, y in pts], col, a)
+    def ln(pts, col, w=2): cv.line([(cx + x * s, cy + y * s) for x, y in pts], col, a, w * s)
+    def rot(pts, deg):
+        c, sn = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+        return [(x * c - y * sn, x * sn + y * c) for x, y in pts]
+
+    if kind == "heart":
+        pts = [(24 * math.sin(t) ** 3, -(19.5 * math.cos(t) - 7.5 * math.cos(2 * t) - 3 * math.cos(3 * t) - 1.5 * math.cos(4 * t)) + 2)
+               for t in [i * 2 * math.pi / 64 for i in range(64)]]
+        poly(pts, RED); circ(-12, -12, 4, (255, 150, 165))
+    elif kind == "lungs":
+        ln([(0, -32), (0, -8)], WHITE2, 4); ln([(0, -8), (-14, 4)], WHITE2, 3); ln([(0, -8), (14, 4)], WHITE2, 3)
+        ell(-17, 8, 13, 23, PINK); ell(17, 8, 13, 23, PINK)
+        ell(-17, 8, 7, 15, (236, 120, 150)); ell(17, 8, 7, 15, (236, 120, 150))
+    elif kind == "brain":
+        for dx, dy, r in [(-12, -8, 13), (12, -8, 13), (-16, 8, 12), (16, 8, 12), (0, 0, 15)]:
+            circ(dx, dy, r, PINK)
+        for pts in ([(0, -22), (0, 22)], [(-18, -6), (-8, -2), (-14, 6)], [(18, -6), (8, -2), (14, 6)], [(-8, 12), (0, 8), (8, 12)]):
+            ln(pts, (200, 100, 135), 2)
+    elif kind == "stomach":
+        ell(4, 8, 21, 18, ORANGE2); circ(-10, -4, 11, ORANGE2)
+        poly([(-8, -34), (0, -34), (2, -10), (-12, -8)], ORANGE2)
+        ell(8, 12, 11, 9, (225, 120, 40))
+    elif kind == "drop":
+        poly([(0, -34), (-17, 6), (17, 6)], LBLUE); circ(0, 10, 18, LBLUE)
+        ell(-7, 6, 3, 7, (200, 230, 255))
+    elif kind == "apple":
+        circ(-8, 6, 18, RED); circ(8, 6, 18, RED); circ(0, 12, 16, RED)
+        ln([(0, -12), (3, -26)], (150, 100, 60), 3); ell(11, -20, 10, 5, GREEN2)
+    elif kind == "pill":
+        left = [(-11, -11), (0, -11), (0, 11), (-11, 11)]; right = [(0, -11), (11, -11), (11, 11), (0, 11)]
+        a_ = -40
+        for pts, col, ox in ((left, LBLUE, -11), (right, WHITE2, 11)):
+            poly(rot(pts, a_), col)
+            ex, ey = rot([(ox, 0)], a_)[0]
+            circ(ex, ey, 11, col)
+    elif kind == "eye":
+        top = [(x, -17 * math.sin(math.pi * (x + 30) / 60)) for x in range(-30, 31, 3)]
+        bot = [(x, 17 * math.sin(math.pi * (x + 30) / 60)) for x in range(30, -31, -3)]
+        poly(top + bot, WHITE2); circ(0, 0, 12, (60, 140, 220)); circ(0, 0, 6, (10, 16, 30)); circ(-3, -3, 2.2, WHITE2)
+    elif kind == "tooth":
+        poly([(-19, -20), (-9, -27), (9, -27), (19, -20), (19, 2), (13, 30), (6, 30), (0, 8), (-6, 30), (-13, 30), (-19, 2)], WHITE2)
+        ln([(-12, -18), (-6, -21)], (200, 210, 230), 2)
+    elif kind == "moon":
+        pts = [(24 * math.cos(math.radians(t)), 24 * math.sin(math.radians(t))) for t in range(55, 306, 5)]
+        pts += [(10 + 20 * math.cos(math.radians(t)), 20 * math.sin(math.radians(t))) for t in range(281, 78, -5)]
+        poly(pts, GOLD); circ(18, -18, 2, WHITE2); circ(26, 4, 1.6, WHITE2)
+    elif kind == "sun":
+        for k in range(8):
+            an = math.radians(k * 45)
+            ln([(20 * math.cos(an), 20 * math.sin(an)), (30 * math.cos(an), 30 * math.sin(an))], GOLD, 3)
+        circ(0, 0, 14, GOLD)
+    elif kind == "bone":
+        shaft = rot([(-17, -5), (17, -5), (17, 5), (-17, 5)], -35)
+        poly(shaft, WHITE2)
+        for sx in (-17, 17):
+            for sy in (-6, 6):
+                x, y = rot([(sx, sy)], -35)[0]
+                circ(x, y, 7, WHITE2)
+    elif kind == "shield":
+        poly([(-21, -22), (0, -31), (21, -22), (21, 3), (0, 31), (-21, 3)], GREEN2)
+        ln([(-9, 0), (-2, 8), (11, -8)], WHITE2, 4)
+    elif kind == "user":
+        circ(0, -14, 10, LBLUE); ell(0, 20, 19, 15, LBLUE)
     else:
-        cv.circle(cx, cy, 24, col, a=a)
-        cv.text(cx, cy, "</>", 14, col, a, "mm")
+        cv.circle(cx, cy, 22 * s, PURPLE, a=a, w=2)
+        circ(0, 0, 5, PURPLE)
+
+
+def icon_glow(kind):
+    return {"heart": RED, "lungs": PINK, "brain": PINK, "stomach": ORANGE2, "drop": LBLUE, "apple": RED,
+            "pill": LBLUE, "eye": LBLUE, "tooth": WHITE2, "moon": GOLD, "sun": GOLD, "bone": WHITE2,
+            "shield": GREEN2, "user": LBLUE}.get(kind, PURPLE)
 
 
 # ================= visuals =================
-class Photo:
-    def __init__(self, path):
-        im = Image.open(path).convert("RGB")
-        w, h = im.size
-        sc = max(BW * SS * 1.3 / w, BH * SS * 1.3 / h)
-        self.base = im.resize((int(w * sc), int(h * sc)), Image.LANCZOS)
-        self.mask = Image.new("L", (BW * SS, BH * SS), 0)
-        ImageDraw.Draw(self.mask).rounded_rectangle([0, 0, BW * SS - 1, BH * SS - 1], radius=28 * SS, fill=255)
-
-    def draw(self, cv, p, idx, a):
-        bw, bh = self.base.size
-        z = 1.0 + 0.14 * p
-        cw, ch = BW * SS * 1.3 / z, BH * SS * 1.3 / z
-        ax = [0.5, 0.25, 0.75, 0.5, 0.4][idx % 5]
-        ay = [0.5, 0.4, 0.4, 0.3, 0.7][idx % 5]
-        l, t = (bw - cw) * ax, (bh - ch) * ay
-        view = self.base.crop((int(l), int(t), int(l + cw), int(t + ch))).resize((BW * SS, BH * SS), Image.BILINEAR)
-        if a < 1:
-            view = Image.blend(Image.new("RGB", view.size, BG), view, a)
-        cv.im.paste(view, (BX * SS, BY * SS), self.mask)
-        cv.rrect(BX, BY, BX + BW - 1, BY + BH - 1, 28, (70, 76, 130), a=a, w=2)
+def v_icon(cv, v, t, T, si):
+    kind = v.get("icon", "heart")
+    a0, a1 = ap(t, 0.1, 0.6), ap(t, 0.9)
+    beat = 1 + (0.06 if kind == "heart" else 0.025) * math.sin(t * (6.5 if kind == "heart" else 3))
+    cv.glow(360, 450, 120, icon_glow(kind), a0)
+    cv.circle(360, 450, 150 * (1 + 0.03 * math.sin(t * 3)), icon_glow(kind), a=a0 * 0.25, w=2)
+    cv.circle(360, 450, 128, icon_glow(kind), a=a0 * 0.6, w=2)
+    draw_icon(cv, kind, 360, 450, a0, 3.1 * beat * ease(t / 0.6 + 0.4))
+    for i, ln in enumerate(wrap_text(str(v.get("sub", "")), 32, 580, False)[:2]):
+        cv.text(360, 700 + i * 50, ln, 32, GRAY, a1, "mm", bold=False)
 
 
-def v_card(cv, v, t, T):
+def v_flow(cv, v, t, T, si):
+    nodes, edges = v["nodes"], v["edges"]
+    n = len(nodes)
+    S = 2 * n - 1
+    st = lambda i: 0.3 + (T * 0.7) * i / S
+    top, bot = (340, 720) if n == 2 else (300, 780)
+    ys = [top + (bot - top) * i / (n - 1) for i in range(n)]
+    X = 190
+    idx = 0
+    for i, nd in enumerate(nodes):
+        a = ap(t, st(idx)); idx += 1
+        draw_icon(cv, nd.get("icon", "user"), X, ys[i], a, 1.3)
+        cv.text(X + 75, ys[i] - 14, str(nd.get("label", "")), 34, WHITE, a, "lm")
+        cv.text(X + 75, ys[i] + 28, str(nd.get("sub", "")), 22, GRAY, a, "lm", bold=False)
+        if i < n - 1:
+            a2 = ap(t, st(idx)); idx += 1
+            y0, y1 = ys[i] + 46, ys[i + 1] - 46
+            cv.arrow(X, y0, X, y0 + (y1 - y0) * a2, DGRAY, 1, 2)
+            cv.text(X + 22, (y0 + y1) / 2, edges[i], 22, ORANGE if i % 2 == 0 else BLUE, a2, "lm")
+    if t > st(S - 1) + 0.6:
+        f = ((t - st(S - 1) - 0.6) % 1.6) / 1.4
+        y = ys[0] + 46 + (ys[-1] - ys[0] - 92) * min(f, 1.0)
+        cv.glow(X, y, 8, ORANGE, 1); cv.circle(X, y, 4, fill=ORANGE)
+
+
+def v_list(cv, v, t, T, si):
+    items = (v.get("items") or [])[:4]
+    a = ap(t, 0.1)
+    cv.text(360, 330, str(v.get("head", "")), 32, GRAY, a, "mm", bold=False)
+    for i, it in enumerate(items):
+        ai = ap(t, 0.5 + (T * 0.65) * i / len(items))
+        y = 440 + i * 125
+        cv.circle(80, y, 18, GREEN, a=ai, w=3)
+        cv.line([(72, y), (78, y + 7), (89, y - 8)], GREEN, ai, 3)
+        cv.text(125, y - 12, str(it.get("name", "")), 32, WHITE, ai, "lm")
+        cv.text(125, y + 28, str(it.get("sub", "")), 22, GRAY, ai, "lm", bold=False)
+        if i < len(items) - 1:
+            cv.line([(50, y + 66), (670, y + 66)], DGRAY, ai * 0.8, 1)
+
+
+def v_stat(cv, v, t, T, si):
+    kind = v.get("icon") or "heart"
+    a0, a1 = ap(t, 0.1), ap(t, 0.6)
+    pulse = 1 + 0.04 * math.sin(t * 3)
+    cv.glow(360, 430, 100, PURPLE, a0)
+    cv.circle(360, 430, 135 * pulse, PURPLE, a=a0 * 0.3, w=2)
+    cv.circle(360, 430, 112, PURPLE, a=a0 * 0.8, w=2)
+    big = str(v.get("big", ""))
+    size = 76
+    while FNT(size, True).getlength(big) > 190 * SS and size > 30:
+        size -= 4
+    cv.text(360, 430, big, size, WHITE, a0, "mm")
+    draw_icon(cv, kind, 360, 640, a1, 0.9)
+    for i, ln in enumerate(wrap_text(str(v.get("label", "")), 30, 580, False)[:2]):
+        cv.text(360, 720 + i * 46, ln, 30, GRAY, a1, "mm", bold=False)
+
+
+def v_card(cv, v, t, T, si):
     rows = [[str(a), str(b)] for a, b in (v.get("rows") or [])[:3]]
     head = str(v.get("header") or "")
     cw = 600
     x0 = (W - cw) // 2
-    items, h = [], 70
+    items, h = [], 80
     for lab, val in rows:
         vl = wrap_text(val, 38, cw - 80)[:3]
         items.append((lab, vl))
         h += 38 + len(vl) * 60 + 34
-    y0 = BY + (BH - h) // 2
+    y0 = 230 + (540 - h) // 2
     a0 = ap(t, 0.1)
     cv.rrect(x0, y0, x0 + cw, y0 + h, 22, fill=(242, 243, 247), a=a0)
     for i in range(3):
@@ -460,48 +623,72 @@ def v_card(cv, v, t, T):
         y += 20
 
 
-def v_stat(cv, v, t, T):
-    a0, a1 = ap(t, 0.1), ap(t, 0.6)
-    pulse = 1 + 0.04 * math.sin(t * 3)
-    cv.glow(360, 430, 100, PURPLE, a0)
-    cv.circle(360, 430, 130 * pulse, PURPLE, a=a0 * 0.3, w=2)
-    cv.circle(360, 430, 110, PURPLE, a=a0 * 0.8, w=2)
-    big = str(v.get("big", ""))
-    size = 76
-    while FNT(size, True).getlength(big) > 190 * SS and size > 30:
-        size -= 4
-    cv.text(360, 430, big, size, WHITE, a0, "mm")
-    for i, ln in enumerate(wrap_text(str(v.get("label", "")), 30, 560)[:2]):
-        cv.text(360, 620 + i * 48, ln, 30, GRAY, a1, "mm", bold=False)
+def v_chart(cv, v, t, T, si):
+    items = v["items"]
+    n = len(items)
+    mx = max(x[1] for x in items) or 1
+    a = ap(t, 0.1)
+    cv.text(360, 320, str(v.get("title", "")), 32, GRAY, a, "mm", bold=False)
+    base, hmax = 740, 330
+    cv.line([(50, base), (670, base)], DGRAY, a, 2)
+    slot = 620 / n
+    cols = [PURPLE, BLUE, GREEN, ORANGE]
+    for i, (lab, val) in enumerate(items):
+        g = ap(t, 0.4 + 0.35 * i, 0.9)
+        bh = hmax * (val / mx) * g
+        cx = 50 + slot * (i + 0.5)
+        bw = min(90, slot * 0.55)
+        cv.rrect(cx - bw / 2, base - bh, cx + bw / 2, base, 10, fill=cols[i % 4], a=0.95 if bh > 4 else 0)
+        if g > 0.3:
+            cv.text(cx, base - bh - 28, (str(int(val)) if val == int(val) else str(val)), 30, WHITE, g, "mm")
+        for k, ln in enumerate(wrap_text(lab, 24, slot - 10, False)[:2]):
+            cv.text(cx, base + 34 + k * 30, ln, 24, GRAY, a, "mm", bold=False)
 
 
-def v_flow(cv, v, t, T):
-    nodes, edges = v["nodes"], v["edges"]
-    n = len(nodes)
-    S = 2 * n - 1
-    st = lambda i: 0.3 + (T * 0.7) * i / S
-    top, bot = (350, 700) if n == 2 else (310, 760)
-    ys = [top + (bot - top) * i / (n - 1) for i in range(n)]
-    X = 140
-    idx = 0
-    for i, nd in enumerate(nodes):
-        a = ap(t, st(idx)); idx += 1
-        col = ORANGE if i == n - 1 else WHITE
-        draw_icon(cv, nd.get("icon", "code"), X, ys[i], col, a)
-        cv.text(205, ys[i] - 12, str(nd.get("label", "")), 30, col, a, "lm")
-        cv.text(205, ys[i] + 24, str(nd.get("sub", "")), 20, GRAY, a, "lm", bold=False)
-        if i < n - 1:
-            a2 = ap(t, st(idx)); idx += 1
-            y0, y1 = ys[i] + 44, ys[i + 1] - 44
-            cv.arrow(X, y0, X, y0 + (y1 - y0) * a2, DGRAY, 1, 2)
-            cv.text(X + 22, (y0 + y1) / 2, edges[i], 20, ORANGE if i % 2 == 0 else BLUE, a2, "lm")
-    if t > st(S - 1) + 0.6:
-        f = ((t - st(S - 1) - 0.6) % 1.6) / 1.4
-        y = ys[0] + 44 + (ys[-1] - ys[0] - 88) * min(f, 1.0)
-        cv.glow(X, y, 8, ORANGE, 1); cv.circle(X, y, 4, fill=ORANGE)
+def ecg_y(x):
+    ph = x % 1.0
+    g = lambda c, w, h: h * math.exp(-((ph - c) / w) ** 2)
+    return g(.16, .035, .12) - g(.34, .012, .12) + g(.38, .014, 1.0) - g(.43, .014, .28) + g(.66, .05, .22)
 
 
-# ================= frame composition =================
+def v_ecg(cv, v, t, T, si):
+    a = ap(t, 0.1)
+    cv.text(360, 330, str(v.get("value", "")), 96, WHITE, a, "mm")
+    cv.text(360, 410, str(v.get("label", "")), 30, GRAY, a, "mm", bold=False)
+    x0, x1, yb = 40, 680, 600
+    prog = min(1.0, max(0.0, (t - 0.3) / (T * 0.7)))
+    pts = []
+    xs = x0 + (x1 - x0) * prog
+    x = x0
+    while x <= xs:
+        pts.append((x, yb - 110 * ecg_y((x - x0) / 150)))
+        x += 3
+    cv.line([(x0, yb), (x1, yb)], DGRAY, a * 0.5, 1)
+    if len(pts) > 1:
+        cv.line(pts, RED, 1, 4)
+        cv.glow(pts[-1][0], pts[-1][1], 10, RED, 1); cv.circle(pts[-1][0], pts[-1][1], 5, fill=WHITE)
+    beat = 1 + 0.07 * math.sin(t * 6.5)
+    draw_icon(cv, "heart", 360, 790, a, 1.0 * beat)
+
+
+def v_outro(cv, v, t, T, si):
+    a0, a1 = ap(t, 0.1), ap(t, 0.7)
+    pulse = 1 + 0.05 * math.sin(t * 3)
+    cv.glow(360, 450, 100, GREEN, a0 * 0.8)
+    cv.circle(360, 450, 120 * pulse, GREEN, a=a0 * 0.25, w=2)
+    cv.circle(360, 450, 96, GREEN, a=a0 * 0.8, w=3)
+    cv.rrect(336, 410, 384, 490, 6, fill=GREEN, a=a0); cv.rrect(320, 426, 400, 474, 6, fill=GREEN, a=a0)
+    cv.text(360, 650, HANDLE, 44, WHITE, a1, "mm")
+    cv.text(360, 710, TAGLINE, 18, BLUE, a1, "mm", bold=False)
+    for i, ln in enumerate(wrap_text(CTA, 26, 600, False)[:2]):
+        cv.text(360, 770 + i * 40, ln, 26, GRAY, ap(t, 1.2), "mm", bold=False)
+
+
+VISUALS = {"icon": v_icon, "flow": v_flow, "list": v_list, "stat": v_stat, "card": v_card,
+           "chart": v_chart, "ecg": v_ecg, "outro": v_outro}
+
+
+# ================= frames, transitions =================
 def draw_title(cv, heading, accent, t):
     words = heading.split() or [""]
     size = 60
@@ -534,7 +721,7 @@ def layout_caption(text):
     if cur:
         lines.append((cur, cw_))
     lh = 72
-    top = 965 - (len(lines) - 1) * lh / 2
+    top = 1010 - (len(lines) - 1) * lh / 2
     pos = []
     for li, (ws, tw) in enumerate(lines):
         x, y = (W * SS - tw) / 2 / SS, top + li * lh
@@ -551,48 +738,103 @@ def draw_caption(cv, pos, keys, k):
         cv.text(x, y, w, 40, col, 1, "lm")
 
 
-def build_video(scenes, photo_path, voice, bounds):
+def tr_slant(A, B, p):
+    w, h = A.size
+    sl = int(0.28 * w)
+    xt = (1 - p) * (w + sl)
+    xb = xt - sl
+    mask = Image.new("L", A.size, 0)
+    ImageDraw.Draw(mask).polygon([(xt, 0), (w, 0), (w, h), (xb, h)], fill=255)
+    out = Image.composite(B, A, mask)
+    if 0 < p < 1:
+        ImageDraw.Draw(out).line([(xt, 0), (xb, h)], fill=PURPLE, width=int(7 * SS))
+        ImageDraw.Draw(out).line([(xt + 14 * SS, 0), (xb + 14 * SS, h)], fill=(40, 46, 110), width=int(3 * SS))
+    return out
+
+
+def tr_slide(A, B, p):
+    w, h = A.size
+    out = Image.new("RGB", A.size, BG)
+    out.paste(A, (-int(p * w), 0))
+    out.paste(B, (int((1 - p) * w), 0))
+    return out
+
+
+def tr_zoom(A, B, p):
+    w, h = A.size
+    z = 1 + 0.12 * (1 - p)
+    cw, ch = w / z, h / z
+    Bz = B.crop((int((w - cw) / 2), int((h - ch) / 2), int((w + cw) / 2), int((h + ch) / 2))).resize(A.size, Image.BILINEAR)
+    return Image.blend(A, Bz, p)
+
+
+TRANSITIONS = [tr_slant, tr_slide, tr_zoom]
+
+
+def build_video(scenes, voice, bounds):
     bg = make_bg()
-    photo = Photo(photo_path) if photo_path else None
     n = len(scenes)
-    for i, sc in enumerate(scenes):
+    origin = [max(bounds[i] - TRANS / 2, 0.0) if i else 0.0 for i in range(n)]
+    for sc in scenes:
         sc["pos"] = layout_caption(sc["say"])
         sc["keysset"] = {clean(w) for k in (sc.get("keys") or []) for w in str(k).split()}
         sc["wts"] = [len(clean(w)) + 1 for w, _, _ in sc["pos"]]
     total = bounds[-1]
-    ff = subprocess.Popen(
-        ["ffmpeg", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
-         "-i", voice, "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
-         "-c:a", "aac", "-b:a", "160k", "-shortest", "final.mp4"],
-        stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    for fi in range(int(total * FPS)):
-        now = fi / FPS
-        si = min(bisect.bisect_right(bounds, now) - 1, n - 1)
+
+    # sound effects
+    ev = []
+    for i in range(1, n):
+        ev.append((bounds[i] - TRANS / 2 - 0.05, "whoosh", 0.9))
+    for i, sc in enumerate(scenes):
+        if sc["visual"]["type"] in ("icon", "stat", "chart", "ecg", "outro"):
+            ev.append((origin[i] + (0.1 if i == 0 else TRANS / 2 + 0.15), "pop", 0.5))
+    build_sfx(ev, total, "work/sfx.wav")
+
+    def layer(si, t):
         sc = scenes[si]
-        s0, s1 = bounds[si], bounds[si + 1]
-        T, t = s1 - s0, now - s0
+        T = bounds[si + 1] - origin[si]
         cv = Cv(bg)
         draw_title(cv, sc.get("heading") or "", sc.get("accent") or "", t)
-        v = sc["visual"]
-        if v["type"] == "photo":
-            photo.draw(cv, min(t / T, 1.0), si, ap(t, 0.0, 0.3))
-        elif v["type"] == "card":
-            v_card(cv, v, t, T)
-        elif v["type"] == "stat":
-            v_stat(cv, v, t, T)
+        VISUALS[sc["visual"]["type"]](cv, sc["visual"], t, T, si)
+        return cv.im
+
+    fc = ["[1:a]volume=1.0[v]", "[2:a]volume=0.55[s]"]
+    ins = ["-i", voice, "-i", "work/sfx.wav"]
+    if os.path.exists("music.mp3"):
+        ins += ["-stream_loop", "-1", "-i", "music.mp3"]
+        fc += ["[3:a]volume=0.05[m]", "[v][s][m]amix=inputs=3:duration=first:normalize=0[a]"]
+    else:
+        fc += ["[v][s]amix=inputs=2:duration=first:normalize=0[a]"]
+    ff = subprocess.Popen(
+        ["ffmpeg", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-"] + ins +
+        ["-filter_complex", ";".join(fc), "-map", "0:v", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast",
+         "-crf", "21", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-shortest", "final.mp4"],
+        stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    for fi in range(int(total * FPS)):
+        now = fi / FPS
+        cap_si = min(bisect.bisect_right(bounds, now) - 1, n - 1)
+        tb = next((i for i in range(1, n) if origin[i] <= now < origin[i] + TRANS), None)
+        if tb is not None:
+            p = ease((now - origin[tb]) / TRANS)
+            img = TRANSITIONS[(tb - 1) % 3](layer(tb - 1, now - origin[tb - 1]), layer(tb, now - origin[tb]), p)
         else:
-            v_flow(cv, v, t, T)
-        sp = max(T - (0.35 if si < n - 1 else 0.6), 0.5)
-        p = min(max(t / sp, 0.0), 0.999)
+            si = max(i for i in range(n) if origin[i] <= now)
+            img = layer(si, now - origin[si])
+        cv = Cv.wrap(img)
+        sc = scenes[cap_si]
+        t = now - bounds[cap_si]
+        T = bounds[cap_si + 1] - bounds[cap_si]
+        sp = max(T - (0.35 if cap_si < n - 1 else 0.6), 0.5)
+        p_ = min(max(t / sp, 0.0), 0.999)
         acc, tot, k = 0.0, sum(sc["wts"]), 0
         for j, wt in enumerate(sc["wts"]):
             acc += wt / tot
-            if p < acc:
-                k = j
-                break
             k = j
+            if p_ < acc:
+                break
         draw_caption(cv, sc["pos"], sc["keysset"], k)
-        cv.text(W / 2, 1235, CHANNEL, 22, (62, 70, 104), 1, "mm", bold=False)
+        cv.text(W / 2, 1238, CHANNEL, 22, (62, 70, 104), 1, "mm", bold=False)
         ff.stdin.write(cv.out().tobytes())
     ff.stdin.close()
     if ff.wait() != 0:
@@ -601,15 +843,18 @@ def build_video(scenes, photo_path, voice, bounds):
 
 
 # ================= thumbnail =================
-def make_thumb(photo_path, l1, l2, out="thumb.jpg"):
+def make_thumb(icon, l1, l2, out="thumb.jpg"):
     TW, TH = 1280, 720
-    if photo_path:
-        img = ImageOps.fit(Image.open(photo_path).convert("RGB"), (TW, TH), method=Image.LANCZOS)
-    else:
-        img = Image.new("RGB", (TW, TH), (14, 20, 48))
-    grad = Image.linear_gradient("L").rotate(90).resize((TW, TH))      # left dark -> right light
-    grad = grad.point(lambda v: int(230 - v * 0.62))
-    img = Image.composite(Image.new("RGB", (TW, TH), (4, 6, 16)), img, grad)
+    bgc = Image.new("RGB", (TW * SS, TH * SS), (8, 12, 30))
+    g = Image.new("RGB", bgc.size, (0, 0, 0))
+    ImageDraw.Draw(g).ellipse([TW * SS * 0.45, TH * SS * 0.05, TW * SS * 1.1, TH * SS * 1.0], fill=(40, 50, 120))
+    bgc = ImageChops.add(bgc, g.filter(ImageFilter.GaussianBlur(160 * SS)))
+    cv = Cv.wrap(bgc)
+    col = icon_glow(icon)
+    cv.glow(960, 360, 220, col, 1.0)
+    cv.circle(960, 360, 250, col, a=0.35, w=3)
+    draw_icon(cv, icon, 960, 360, 1.0, 7.0)
+    img = bgc.resize((TW, TH), Image.BOX)
     d = ImageDraw.Draw(img)
 
     def F2(sz):
@@ -618,26 +863,25 @@ def make_thumb(photo_path, l1, l2, out="thumb.jpg"):
             try: f.set_variation_by_name("Bold")
             except Exception: pass
         return f
-    d.rounded_rectangle([50, 50, 270, 120], radius=14, fill=(210, 22, 44))
-    d.text((160, 85), "ताजा खबर", font=F2(38), fill="white", anchor="mm")
-    size = 104
+    d.rounded_rectangle([50, 50, 330, 120], radius=14, fill=(24, 160, 90))
+    d.text((190, 85), "स्वास्थ्य जानकारी", font=F2(34), fill="white", anchor="mm")
+
     def lines_for(text, sz):
         f = F2(sz); out_, cur = [], ""
         for w in text.split():
             t_ = (cur + " " + w).strip()
-            if f.getlength(t_) <= 780 or not cur: cur = t_
+            if f.getlength(t_) <= 640 or not cur: cur = t_
             else: out_.append(cur); cur = w
         if cur: out_.append(cur)
         return out_
-    while size > 52 and (len(lines_for(l1, size)) + len(lines_for(l2, size))) * size * 1.35 > 500:
+    size = 110
+    while size > 52 and (len(lines_for(l1, size)) + len(lines_for(l2, size))) * size * 1.35 > 480:
         size -= 6
     y = 170
     for ln in lines_for(l1, size):
-        d.text((54, y), ln, font=F2(size), fill=(255, 255, 255), anchor="lt",
-               stroke_width=3, stroke_fill=(0, 0, 0)); y += int(size * 1.35)
+        d.text((54, y), ln, font=F2(size), fill=(255, 255, 255), anchor="lt", stroke_width=3, stroke_fill=(0, 0, 0)); y += int(size * 1.35)
     for ln in lines_for(l2, size):
-        d.text((54, y), ln, font=F2(size), fill=(255, 214, 10), anchor="lt",
-               stroke_width=3, stroke_fill=(0, 0, 0)); y += int(size * 1.35)
+        d.text((54, y), ln, font=F2(size), fill=(255, 214, 10), anchor="lt", stroke_width=3, stroke_fill=(0, 0, 0)); y += int(size * 1.35)
     d.text((54, TH - 50), CHANNEL, font=F2(34), fill=(235, 235, 245), anchor="lm")
     q = 90
     img.save(out, "JPEG", quality=q)
@@ -659,7 +903,7 @@ def yt_token():
 
 def upload(path, title, desc):
     meta = {"snippet": {"title": (title + " #Shorts")[:95], "description": desc,
-                        "tags": ["Nepal", "Nepali News", "Shorts"], "categoryId": "25"},
+                        "tags": ["Health", "Swasthya", "Nepal", "Shorts"], "categoryId": "27"},
             "status": {"privacyStatus": PRIVACY, "selfDeclaredMadeForKids": False}}
     B = "xxBOUNDARYxx"
     body = (f"--{B}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"
@@ -691,22 +935,24 @@ def main():
     print("raqm:", features.check("raqm"))
     os.makedirs("work", exist_ok=True)
     posted = load_posted()
-    news = pick_news(posted)
-    if not news:
-        raise SystemExit("Naya samachar bhetiyena")
-    print("News:", news["title"])
-    photo = get_image(news["link"], "work/photo.jpg")
-    data = make_script(news, bool(photo))
+    topic = pick_topic(posted)
+    if not topic:
+        raise SystemExit("Sabai topic sakiyo. topics.txt ma naya topic thapnu.")
+    print("Topic:", topic)
+    data = make_script(topic)
     if not data:
         raise SystemExit("Gemini le script banauna sakena (upar ko status/body herne)")
     voice, bounds = make_voice(data["scenes"])
-    video = build_video(data["scenes"], photo, voice, bounds)
+    video = build_video(data["scenes"], voice, bounds)
     th = data.get("thumb") or {}
-    thumb = make_thumb(photo, str(th.get("l1") or news["title"]), str(th.get("l2") or ""))
-    vid, tok = upload(video, data.get("title") or news["title"], news["title"] + "\n\n" + news["link"])
+    icon = th.get("icon") if th.get("icon") in ICONS.split("|") else "heart"
+    thumb = make_thumb(icon, str(th.get("l1") or topic), str(th.get("l2") or ""))
+    vid, tok = upload(video, data.get("title") or topic,
+                      f"{topic}\n\nयो भिडियो सामान्य जानकारीका लागि मात्र हो। स्वास्थ्य समस्या भए डाक्टरसँग सल्लाह लिनुहोस्।\n\n#health #swasthya #nepal #shorts")
     set_thumbnail(vid, tok, thumb)
-    posted.append(news["link"])
-    json.dump(posted[-300:], open("posted.json", "w"), ensure_ascii=False)
+    if not os.environ.get("TOPIC", "").strip():
+        posted.append(topic)
+        json.dump(posted[-300:], open("posted.json", "w"), ensure_ascii=False)
 
 
 if __name__ == "__main__":
