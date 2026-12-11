@@ -1,385 +1,266 @@
-import os, re, json, glob, asyncio, subprocess, requests
-import xml.etree.ElementTree as ET
-from functools import lru_cache
-from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageFilter, ImageChops
+import os, json, re, asyncio, subprocess, textwrap, random
+from pathlib import Path
+from datetime import datetime, timezone
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
 import edge_tts
 from gemini_helper import gemini_json
 
 W, H = 720, 1280
 FPS = 30
-CHANNEL = os.environ.get("CHANNEL_NAME", "Ron News Nepal")
-PRIVACY = os.environ.get("UPLOAD_PRIVACY", "private") or "private"
-VOICE = "ne-NP-SagarNeural"
-FEEDS = ["https://www.onlinekhabar.com/feed", "https://www.setopati.com/feed"]
-UA = {"User-Agent": "Mozilla/5.0"}
+OUT = Path("output")
+WORK = Path("work")
+OUT.mkdir(exist_ok=True)
+WORK.mkdir(exist_ok=True)
 
-WHITE, DIM = (240, 242, 250), (78, 84, 110)
-PURPLE, PURPLE_DIM = (122, 130, 255), (62, 66, 130)
-BOX_X, BOX_Y, BOX_W, BOX_H = 40, 230, 640, 530
-VARIANTS = [(1.0, .5, .5), (1.5, .2, .4), (1.5, .8, .4), (1.9, .5, .3), (1.4, .5, .85)]
+CHANNEL = os.getenv("CHANNEL_NAME", "Tech Info Nepal")
+VOICE = os.getenv("TTS_VOICE", "ne-NP-SagarNeural")
+PRIVACY = os.getenv("UPLOAD_PRIVACY", "public")
+MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
+def run(cmd):
+    p = subprocess.run(cmd, text=True, capture_output=True)
+    if p.returncode:
+        print(p.stderr[-2500:])
+        raise RuntimeError("Command failed: " + " ".join(cmd[:4]))
+    return p.stdout.strip()
 
-def sh(cmd):
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode != 0:
-        print(r.stderr[-1500:])
-        raise RuntimeError("ffmpeg/ffprobe failed")
-    return r.stdout
-
-
-# ---------- samachar ----------
-def load_posted():
+def load_history():
     try:
-        return json.load(open("posted.json"))
+        return json.loads(Path("topic_history.json").read_text(encoding="utf-8"))
     except Exception:
         return []
 
+def make_content(history):
+    recent = [x.get("topic","") for x in history[-40:]]
+    slot = os.getenv("VIDEO_SLOT", "daily")
+    prompt = f"""
+तिमी नेपाली भाषामा प्रविधि व्याख्या गर्ने अनुभवी YouTube Shorts लेखक हौ।
+आजको लागि नयाँ, उपयोगी र रोचक TECH INFORMATION भिडियो बनाऊ।
+यस पटकको publishing slot: {slot}
+हालै प्रयोग भएका विषय (यी नदोहोर्‍याऊ): {json.dumps(recent, ensure_ascii=False)}
 
-def pick_news(posted):
-    for url in FEEDS:
-        try:
-            root = ET.fromstring(requests.get(url, headers=UA, timeout=30).content)
-        except Exception as e:
-            print("feed error", url, e)
-            continue
-        for it in root.iter("item"):
-            link = (it.findtext("link") or "").strip()
-            if not link or link in posted:
-                continue
-            title = (it.findtext("title") or "").strip()
-            desc = re.sub(r"<[^>]+>", " ", it.findtext("description") or "").strip()
-            return {"title": title, "desc": desc[:1000], "link": link}
-    return None
+विषय क्षेत्र: Cybersecurity awareness, smartphone features, Wi-Fi, internet,
+AI, Android, Google tools, social media privacy, 5G/6G, digital safety,
+computer technology, useful apps and technology explainers.
 
+महत्त्वपूर्ण:
+- कुनै वास्तविक व्यक्तिको अकाउन्ट/डिभाइस ह्याक गर्ने निर्देशन नदेऊ।
+- पासवर्ड चोरी, malware, phishing बनाउन चरणबद्ध निर्देशन नदेऊ।
+- नबनाइएको नयाँ घटना, तथ्याङ्क, मिति वा अनुसन्धानको दाबी नगर।
+- स्थायी/व्याख्यात्मक विषय रोज; तथ्य अनिश्चित भए सामान्य भाषामा भन।
+- नेपाली प्राकृतिक र बोलिचालीमा होस्; आवश्यक technical terms English मै राख।
+- भिडियो ६०–९० सेकेन्डको बोल्ने समय पुग्ने गरी ८ दृश्य बनाऊ।
+- पहिलो ३ सेकेन्डमा बलियो Hook, अन्त्यमा छोटो निष्कर्ष।
+- प्रत्येक scene मा १–२ छोटा वाक्य; सबै scene को narration जम्मा करिब 130–170 नेपाली शब्द।
+- दृश्यको text narration सँग मेल खानुपर्छ।
+- title आकर्षक तर भ्रामक नहोस्। title ७० अक्षरभित्र।
+- description मा छोटो सारांश, 3–5 hashtags र स्रोत/थप पढाइका लागि सामान्य विश्वसनीय वेबसाइटको नाम उल्लेख गर; बनावटी URL नबनाऊ।
+- tags 8–15 वटा।
+- output JSON मात्र।
 
-def get_image(link, out):
-    try:
-        html = requests.get(link, headers=UA, timeout=30).text
-        m = re.search(r'property=["\']og:image["\'][^>]*content=["\']([^"\']+)', html) \
-            or re.search(r'content=["\']([^"\']+)["\'][^>]*property=["\']og:image', html)
-        if not m:
-            return None
-        open(out, "wb").write(requests.get(m.group(1), headers=UA, timeout=30).content)
-        Image.open(out).verify()
-        return out
-    except Exception as e:
-        print("image error", e)
-        return None
-
-
-# ---------- script (Gemini) ----------
-def make_script(news):
-    prompt = f"""तिमी नेपाली समाचारको YouTube Shorts स्क्रिप्ट लेखक हौ। तल दिइएको समाचारमा मात्र आधारित भएर
-शुद्ध औपचारिक नेपालीमा करिब ६० सेकेन्डको भिडियो स्क्रिप्ट लेख।
-
-नियम:
-- ८ वटा दृश्य (scene)। पहिलो दृश्यले ध्यान तान्ने मुख्य कुरा भन्ने, अन्तिम दृश्यमा सारांश।
-- प्रत्येक दृश्यको "text" मा १-२ छोटा वाक्य (जम्मा करिब १४०-१६० शब्द)।
-- "heading": २-३ शब्दको छोटो शीर्षक, "accent": heading मा भएको एउटा शब्द।
-- "keys": text मा भएका १-३ मुख्य शब्द (हुबहु उही रूपमा)।
-- "card": समाचारमा भएको तथ्य (नाम, रकम, स्थान, मिति) देखाउन चाहिँ भने
-  {{"header": "छोटो नाम", "rows": [["लेबल", "मान"], ...]}} (बढीमा ३ पङ्क्ति), नत्र null।
-  समाचारमा नभएको कुरा कहिल्यै नलेख्ने, अनुमान नगर्ने।
-- कम्तीमा ३ दृश्यमा card राख, बाँकीमा null (फोटो देखिन्छ)।
-
-केवल JSON फर्काऊ:
-{{"title": "YouTube शीर्षक", "scenes": [{{"heading": "", "accent": "", "text": "", "keys": [], "card": null}}]}}
-
-समाचार शीर्षक: {news['title']}
-विवरण: {news['desc']}"""
+JSON ढाँचा:
+{{
+ "topic":"विषय",
+ "title":"YouTube title",
+ "description":"YouTube description",
+ "tags":["technology","Nepali tech"],
+ "scenes":[
+   {{"heading":"SHORT ENGLISH HEADING","narration":"नेपाली voice-over वाक्यहरू","caption":"छोटो नेपाली subtitle","visual":"phone|wifi|ai|shield|chip|network|cloud|robot"}}
+ ]
+}}
+"""
     data = gemini_json(prompt)
-    if not data or not data.get("scenes"):
-        return None
+    if not isinstance(data, dict) or len(data.get("scenes", [])) < 6:
+        raise RuntimeError("Gemini बाट पर्याप्त scenes आएनन्। GEMINI_API_KEY र quota जाँच्नुहोस्।")
+    data["scenes"] = data["scenes"][:8]
+    for sc in data["scenes"]:
+        for k in ("heading", "narration", "caption", "visual"):
+            sc[k] = str(sc.get(k, "")).strip()
+        if not sc["narration"]:
+            raise RuntimeError("Scene narration खाली आयो।")
     return data
 
+def font(size, bold=False):
+    candidates = [
+        "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf" if bold else
+        "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansDevanagariUI-Bold.ttf" if bold else
+        "/usr/share/fonts/truetype/noto/NotoSansDevanagariUI-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    ]
+    for p in candidates:
+        if os.path.exists(p):
+            return ImageFont.truetype(p, size)
+    return ImageFont.load_default()
 
-# ---------- design ----------
-@lru_cache(maxsize=None)
-def font_path(bold):
-    names = (["NotoSansDevanagari-Bold.ttf", "NotoSansDevanagari-SemiBold.ttf"] if bold else []) \
-        + ["NotoSansDevanagari-Regular.ttf"]
-    for n in names:
-        hit = glob.glob(f"/usr/share/fonts/**/{n}", recursive=True)
-        if hit:
-            return hit[0]
-    hit = glob.glob("/usr/share/fonts/**/*Devanagari*.ttf", recursive=True)
-    if hit:
-        return hit[0]
-    raise RuntimeError("Devanagari font bhetiyena (fonts-noto-core install garnu)")
-
-
-@lru_cache(maxsize=None)
-def F(size, bold=True):
-    return ImageFont.truetype(font_path(bold), size)
-
-
-def clean(w):
-    return re.sub(r"[^\w]", "", w, flags=re.UNICODE)
-
-
-def wrap_text(font, text, maxw):
+def wrap(draw, text, f, maxw):
     lines, cur = [], ""
-    for w in text.split():
-        t = (cur + " " + w).strip()
-        if font.getlength(t) <= maxw or not cur:
-            cur = t
+    for word in text.split():
+        test = (cur + " " + word).strip()
+        if draw.textbbox((0,0), test, font=f)[2] <= maxw or not cur:
+            cur = test
         else:
-            lines.append(cur)
-            cur = w
-    if cur:
-        lines.append(cur)
+            lines.append(cur); cur = word
+    if cur: lines.append(cur)
     return lines
 
-
-def bg_layer():
-    base = Image.new("RGB", (W, H), (7, 9, 20))
-    glow = Image.new("RGB", (W, H), (0, 0, 0))
-    ImageDraw.Draw(glow).ellipse([-120, 300, W + 120, 1000], fill=(28, 32, 74))
-    return ImageChops.add(base, glow.filter(ImageFilter.GaussianBlur(170)))
-
-
-def draw_title(img, heading, accent):
-    d = ImageDraw.Draw(img)
-    words = heading.split() or [""]
-    size = 60
-    while True:
-        f = F(size, True)
-        sp = f.getlength(" ")
-        total = sum(f.getlength(w) for w in words) + sp * (len(words) - 1)
-        if total <= W - 80 or size <= 34:
-            break
-        size -= 4
-    idx = next((i for i, w in enumerate(words) if clean(w) == clean(accent)), len(words) - 1)
-    x = (W - total) / 2
-    for i, w in enumerate(words):
-        d.text((x, 80), w, font=f, fill=PURPLE if i == idx else WHITE)
-        x += f.getlength(w) + sp
-
-
-def draw_photo(img, path, idx):
-    z, ax, ay = VARIANTS[idx % len(VARIANTS)]
-    im = Image.open(path).convert("RGB")
-    w, h = im.size
-    cw, ch = w / z, h / z
-    l, t = (w - cw) * ax, (h - ch) * ay
-    im = ImageOps.fit(im.crop((int(l), int(t), int(l + cw), int(t + ch))),
-                      (BOX_W, BOX_H), method=Image.LANCZOS)
-    mask = Image.new("L", (BOX_W, BOX_H), 0)
-    ImageDraw.Draw(mask).rounded_rectangle([0, 0, BOX_W - 1, BOX_H - 1], radius=28, fill=255)
-    img.paste(im, (BOX_X, BOX_Y), mask)
-    ImageDraw.Draw(img).rounded_rectangle([BOX_X, BOX_Y, BOX_X + BOX_W - 1, BOX_Y + BOX_H - 1],
-                                          radius=28, outline=(70, 76, 130), width=2)
-
-
-def draw_card(img, card, heading):
-    d = ImageDraw.Draw(img)
-    card = card or {}
-    rows = [[str(a), str(b)] for a, b in (card.get("rows") or [])[:3]]
-    head = str(card.get("header") or "")
-    if not rows:
-        rows, head = [["", heading]], ""
-    cw = 600
-    x0 = (W - cw) // 2
-    fl, fv = F(26, False), F(40, True)
-    items, h = [], 70
-    for lab, val in rows:
-        vl = wrap_text(fv, val, cw - 80)[:3]
-        items.append((lab, vl))
-        h += (36 if lab else 0) + len(vl) * 62 + 34
-    h += 10
-    y0 = BOX_Y + (BOX_H - h) // 2
-    d.rounded_rectangle([x0, y0, x0 + cw, y0 + h], radius=22, fill=(242, 243, 247))
-    for i in range(3):
-        d.ellipse([x0 + 24 + i * 24, y0 + 24, x0 + 36 + i * 24, y0 + 36],
-                  fill=[(255, 95, 86), (255, 189, 46), (39, 201, 63)][i])
-    if head:
-        d.text((x0 + 110, y0 + 17), head, font=F(24, False), fill=(110, 115, 135))
-    y = y0 + 70
-    for lab, vl in items:
-        if lab:
-            d.text((x0 + 40, y), lab, font=fl, fill=(120, 125, 145))
-            y += 36
-        for ln in vl:
-            d.text((x0 + 40, y), ln, font=fv, fill=(20, 24, 40))
-            y += 62
-        y += 12
-        d.line([x0 + 40, y, x0 + cw - 40, y], fill=(222, 224, 232), width=2)
-        y += 22
-
-
-def layout_caption(text):
-    f = F(42, True)
-    sp = f.getlength(" ")
-    lines, cur, curw = [], [], 0
-    for w in text.split():
-        wl = f.getlength(w)
-        add = wl if not cur else sp + wl
-        if cur and curw + add > W - 110:
-            lines.append((cur, curw))
-            cur, curw = [w], wl
-        else:
-            cur.append(w)
-            curw += add
-    if cur:
-        lines.append((cur, curw))
-    lh = 72
-    top = 975 - len(lines) * lh / 2
-    pos = []
-    for li, (ws, tw) in enumerate(lines):
-        x, y = (W - tw) / 2, top + li * lh
-        for w in ws:
-            pos.append((w, x, y))
-            x += f.getlength(w) + sp
-    return pos
-
-
-def render_state(static, pos, keys, k, out):
-    img = static.copy()
-    d = ImageDraw.Draw(img)
-    f = F(42, True)
-    for i, (w, x, y) in enumerate(pos):
-        key = clean(w) in keys
-        if i <= k:
-            col = PURPLE if key else WHITE
-        else:
-            col = PURPLE_DIM if key else DIM
-        d.text((x, y), w, font=f, fill=col)
-    img.save(out)
-
-
-# ---------- audio / video ----------
-async def _tts(text, out):
-    await edge_tts.Communicate(text, VOICE, rate="+10%").save(out)
-
-
-def tts(text, out):
-    for i in range(3):
-        try:
-            asyncio.run(_tts(text, out))
-            if os.path.getsize(out) > 1000:
-                return
-        except Exception as e:
-            print("tts retry", i, e)
-    raise RuntimeError("edge-tts failed")
-
-
-def dur(path):
-    return float(sh(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                     "-of", "csv=p=0", path]).strip())
-
-
-def build_video(scenes, photo):
-    os.makedirs("work", exist_ok=True)
-    bg = bg_layer()
-    PAD = 0.35
-    frames, wavs = [], []
-    for si, sc in enumerate(scenes):
-        text = sc["text"].strip()
-        mp3, wav = f"work/s{si}.mp3", f"work/s{si}.wav"
-        tts(text, mp3)
-        sh(["ffmpeg", "-y", "-i", mp3, "-ar", "44100", "-ac", "2",
-            "-af", f"apad=pad_dur={PAD}", wav])
-        total = dur(wav)
-        wavs.append(wav)
-
-        static = bg.copy()
-        heading = sc.get("heading") or ""
-        draw_title(static, heading, sc.get("accent") or "")
-        card = sc.get("card")
-        if isinstance(card, dict) and card.get("rows"):
-            draw_card(static, card, heading)
-        elif photo:
-            draw_photo(static, photo, si)
-        else:
-            draw_card(static, None, heading)
-        ImageDraw.Draw(static).text((W // 2 - F(24, False).getlength(CHANNEL) / 2, 1215),
-                                    CHANNEL, font=F(24, False), fill=(60, 66, 96))
-
-        pos = layout_caption(text)
-        keys = {clean(w) for k in (sc.get("keys") or []) for w in str(k).split()}
-        weights = [len(clean(w)) + 1 for w, _, _ in pos]
-        speech = max(total - PAD, 0.5)
-        for k in range(len(pos)):
-            png = f"work/s{si}_w{k}.png"
-            render_state(static, pos, keys, k, png)
-            t = speech * weights[k] / sum(weights)
-            if k == len(pos) - 1:
-                t += PAD
-            frames.append((png, t))
-
-    with open("work/frames.txt", "w") as f:
-        for png, t in frames:
-            f.write(f"file '{os.path.basename(png)}'\nduration {t:.3f}\n")
-        f.write(f"file '{os.path.basename(frames[-1][0])}'\n")
-    with open("work/audio.txt", "w") as f:
-        for w in wavs:
-            f.write(f"file '{os.path.basename(w)}'\n")
-
-    sh(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "work/frames.txt",
-        "-vf", f"fps={FPS},format=yuv420p", "-c:v", "libx264", "-preset", "veryfast",
-        "-crf", "20", "work/video.mp4"])
-    sh(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "work/audio.txt",
-        "-c", "copy", "work/voice.wav"])
-
-    if os.path.exists("music.mp3"):
-        sh(["ffmpeg", "-y", "-i", "work/video.mp4", "-i", "work/voice.wav",
-            "-stream_loop", "-1", "-i", "music.mp3",
-            "-filter_complex",
-            "[2:a]volume=0.05[m];[1:a][m]amix=inputs=2:duration=first:dropout_transition=0[a]",
-            "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac",
-            "-b:a", "160k", "-shortest", "final.mp4"])
+def draw_visual(draw, kind):
+    cx, cy = 360, 535
+    draw.ellipse((145, 320, 575, 750), outline=(35, 85, 160), width=4)
+    draw.ellipse((185, 360, 535, 710), outline=(22, 55, 105), width=3)
+    col = (58, 205, 255)
+    if kind == "phone":
+        draw.rounded_rectangle((270,365,450,690), radius=28, outline=col, width=9)
+        draw.rounded_rectangle((290,405,430,645), radius=12, fill=(15,35,70))
+        draw.ellipse((348,660,372,684), fill=col)
+    elif kind in ("wifi","network"):
+        for r in (75,125,175):
+            draw.arc((cx-r,cy-r,cx+r,cy+r), 215, 325, fill=col, width=12)
+        draw.ellipse((345,570,375,600), fill=col)
+        draw.line((360,590,360,680), fill=col, width=10)
+    elif kind == "shield":
+        pts=[(360,350),(500,405),(480,590),(360,700),(240,590),(220,405)]
+        draw.polygon(pts, outline=col, fill=(15,45,85), width=8)
+        draw.line((300,520,345,565,430,460), fill=(100,255,190), width=18)
+    elif kind in ("ai","robot"):
+        draw.rounded_rectangle((245,390,475,640), radius=48, outline=col, width=10)
+        draw.ellipse((295,475,335,515), fill=(100,255,210))
+        draw.ellipse((385,475,425,515), fill=(100,255,210))
+        draw.arc((310,500,410,590), 15, 165, fill=col, width=8)
+        draw.line((360,390,360,335), fill=col, width=8)
+        draw.ellipse((345,315,375,345), fill=col)
+    elif kind == "chip":
+        draw.rounded_rectangle((260,405,460,625), radius=22, outline=col, width=10)
+        for x in range(280,441,40):
+            draw.line((x,370,x,405), fill=col, width=8)
+            draw.line((x,625,x,660), fill=col, width=8)
+        for y in range(430,601,40):
+            draw.line((225,y,260,y), fill=col, width=8)
+            draw.line((460,y,495,y), fill=col, width=8)
+        draw.text((300,490),"AI",font=font(72,True),fill=(220,245,255))
     else:
-        sh(["ffmpeg", "-y", "-i", "work/video.mp4", "-i", "work/voice.wav",
-            "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-shortest", "final.mp4"])
-    return "final.mp4"
+        draw.ellipse((260,420,460,620), outline=col, width=10)
+        draw.arc((210,370,510,670), 0, 360, fill=col, width=8)
+        draw.line((360,390,360,650), fill=col, width=6)
+        draw.line((230,520,490,520), fill=col, width=6)
 
+def make_scene(sc, index, total):
+    im = Image.new("RGB",(W,H),(5,9,22))
+    # soft tech glow
+    glow = Image.new("RGBA",(W,H),(0,0,0,0))
+    gd = ImageDraw.Draw(glow)
+    gd.ellipse((100,250,620,820), fill=(0,90,180,75))
+    glow = glow.filter(ImageFilter.GaussianBlur(90))
+    im = Image.alpha_composite(im.convert("RGBA"),glow).convert("RGB")
+    d = ImageDraw.Draw(im)
+    # circuit-like accents
+    for x in range(30,W,90):
+        d.line((x,0,x,150),fill=(12,28,55),width=2)
+    d.text((38,35),CHANNEL.upper(),font=font(22,True),fill=(100,180,220))
+    d.text((W-110,35),f"{index+1:02d}/{total:02d}",font=font(22,True),fill=(100,120,155))
+    heading = sc["heading"][:42]
+    hf = font(48,True)
+    lines = wrap(d,heading,hf,640)
+    y=115
+    for line in lines[:2]:
+        box=d.textbbox((0,0),line,font=hf); d.text(((W-(box[2]-box[0]))/2,y),line,font=hf,fill=(245,248,255)); y+=62
+    draw_visual(d,sc.get("visual","chip").lower())
+    # bottom subtitle panel
+    d.rounded_rectangle((32,865,688,1160),radius=28,fill=(10,18,38),outline=(35,75,125),width=2)
+    cf=font(34,True)
+    lines=wrap(d,sc["caption"],cf,590)
+    y=900
+    for line in lines[:5]:
+        box=d.textbbox((0,0),line,font=cf)
+        d.text(((W-(box[2]-box[0]))/2,y),line,font=cf,fill=(245,247,255))
+        y+=55
+    d.text((40,1215),"TECH EXPLAINER  •  NEPALI",font=font(18,True),fill=(75,125,175))
+    path=WORK/f"scene_{index:02d}.png"
+    im.save(path)
+    return path
 
-# ---------- YouTube ----------
-def yt_token():
-    r = requests.post("https://oauth2.googleapis.com/token", data={
-        "client_id": os.environ["YT_CLIENT_ID"],
-        "client_secret": os.environ["YT_CLIENT_SECRET"],
-        "refresh_token": os.environ["YT_REFRESH_TOKEN"],
-        "grant_type": "refresh_token"}, timeout=30)
-    if r.status_code != 200:
-        raise RuntimeError(f"YouTube token error: {r.text}")
+async def make_voice(text, path):
+    await edge_tts.Communicate(text,VOICE,rate="+5%",volume="+0%").save(str(path))
+
+def probe_duration(path):
+    return float(run(["ffprobe","-v","error","-show_entries","format=duration","-of","csv=p=0",str(path)]))
+
+def build_video(data):
+    images=[]; audios=[]
+    for i,sc in enumerate(data["scenes"]):
+        img=make_scene(sc,i,len(data["scenes"]))
+        audio=WORK/f"voice_{i:02d}.mp3"
+        asyncio.run(make_voice(sc["narration"],audio))
+        images.append(img); audios.append(audio)
+    segments=[]
+    for i,(img,aud) in enumerate(zip(images,audios)):
+        dur=probe_duration(aud)+0.15
+        seg=WORK/f"segment_{i:02d}.mp4"
+        # gentle slow zoom, one image per scene
+        frames=max(1,int(dur*FPS))
+        vf=f"zoompan=z='min(zoom+0.00035,1.035)':d={frames}:s={W}x{H}:fps={FPS},format=yuv420p"
+        run(["ffmpeg","-y","-loop","1","-i",str(img),"-i",str(aud),
+             "-vf",vf,"-t",str(dur),"-c:v","libx264","-preset","veryfast","-crf","22",
+             "-c:a","aac","-b:a","128k","-shortest",str(seg)])
+        segments.append(seg)
+    concat=WORK/"concat.txt"
+    concat.write_text("".join(f"file '{p.resolve()}'\n" for p in segments),encoding="utf-8")
+    out=OUT/"tech_video.mp4"
+    run(["ffmpeg","-y","-f","concat","-safe","0","-i",str(concat),
+         "-c","copy","-movflags","+faststart",str(out)])
+    # opening frame/cover artwork saved alongside video
+    images[0].replace(OUT/"cover.png")
+    return out
+
+def youtube_token():
+    import requests
+    r=requests.post("https://oauth2.googleapis.com/token",data={
+        "client_id":os.environ["YT_CLIENT_ID"],
+        "client_secret":os.environ["YT_CLIENT_SECRET"],
+        "refresh_token":os.environ["YT_REFRESH_TOKEN"],
+        "grant_type":"refresh_token"},timeout=40)
+    if r.status_code!=200:
+        raise RuntimeError("YouTube OAuth refresh failed: "+r.text[:500])
     return r.json()["access_token"]
 
-
-def upload(path, title, desc):
-    meta = {"snippet": {"title": (title + " #Shorts")[:95], "description": desc,
-                        "categoryId": "25"},
-            "status": {"privacyStatus": PRIVACY, "selfDeclaredMadeForKids": False}}
-    B = "xxBOUNDARYxx"
-    body = (f"--{B}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"
-            f"{json.dumps(meta, ensure_ascii=False)}\r\n--{B}\r\n"
-            f"Content-Type: video/mp4\r\n\r\n").encode("utf-8") \
-        + open(path, "rb").read() + f"\r\n--{B}--".encode()
-    r = requests.post(
-        "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=multipart&part=snippet,status",
-        headers={"Authorization": f"Bearer {yt_token()}",
-                 "Content-Type": f"multipart/related; boundary={B}"},
-        data=body, timeout=600)
-    print("YouTube:", r.status_code, r.text[:300])
-    if r.status_code != 200:
-        raise RuntimeError("YouTube upload failed")
-
+def upload_video(path,data):
+    import requests
+    title=(data.get("title") or data.get("topic") or "Nepali Tech Information").strip()
+    if "#Shorts" not in title: title += " #Shorts"
+    desc=(data.get("description") or "").strip()
+    if not desc: desc=f"{data.get('topic','Tech Information')} बारे नेपालीमा छोटो जानकारी।"
+    if "#Shorts" not in desc: desc += "\n\n#Shorts #NepaliTech #Technology"
+    tags=[str(t)[:30] for t in data.get("tags",[])[:15]]
+    meta={"snippet":{"title":title[:100],"description":desc[:5000],
+                    "tags":tags,"categoryId":"28"},
+          "status":{"privacyStatus":PRIVACY,"selfDeclaredMadeForKids":False}}
+    token=youtube_token()
+    # resumable upload is more reliable than one large multipart request
+    headers={"Authorization":f"Bearer {token}","Content-Type":"application/json",
+             "X-Upload-Content-Type":"video/mp4","X-Upload-Content-Length":str(path.stat().st_size)}
+    r=requests.post("https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status",
+                    headers=headers,json=meta,timeout=60)
+    if r.status_code not in (200,201):
+        raise RuntimeError("YouTube upload session failed: "+r.text[:600])
+    upload_url=r.headers.get("Location")
+    if not upload_url: raise RuntimeError("YouTube upload URL प्राप्त भएन।")
+    with path.open("rb") as f:
+        u=requests.put(upload_url,data=f,headers={"Content-Type":"video/mp4"},timeout=900)
+    if u.status_code not in (200,201):
+        raise RuntimeError("YouTube video upload failed: "+u.text[:800])
+    result=u.json()
+    print("UPLOAD SUCCESS:",result.get("id"),"TITLE:",title)
 
 def main():
-    posted = load_posted()
-    news = pick_news(posted)
-    if not news:
-        raise SystemExit("Naya samachar bhetiyena")
-    print("News:", news["title"])
-    data = make_script(news)
-    if not data:
-        raise SystemExit("Gemini le script banauna sakena (upar ko status/body herne)")
-    photo = get_image(news["link"], "work_bg.jpg")
-    video = build_video(data["scenes"], photo)
-    upload(video, data.get("title") or news["title"], news["title"] + "\n\n" + news["link"])
-    posted.append(news["link"])
-    json.dump(posted[-200:], open("posted.json", "w"), ensure_ascii=False)
+    history=load_history()
+    data=make_content(history)
+    print("TOPIC:",data.get("topic"))
+    video=build_video(data)
+    upload_video(video,data)
+    history.append({"topic":data.get("topic",""),"date":datetime.now(timezone.utc).isoformat()})
+    Path("topic_history.json").write_text(json.dumps(history[-100:],ensure_ascii=False,indent=2),encoding="utf-8")
+    print("DONE:",video)
 
-
-if __name__ == "__main__":
+if __name__=="__main__":
     main()
