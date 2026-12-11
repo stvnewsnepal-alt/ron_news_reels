@@ -1,9 +1,10 @@
+
 name: reels
 
 on:
   schedule:
-    - cron: "15 1 * * *"    # nepal 7:00 AM
-    - cron: "15 13 * * *"   # nepal 7:00 PM
+    - cron: "15 1 * * *"    # Nepal 7:00 AM
+    - cron: "15 13 * * *"   # Nepal 7:00 PM
   workflow_dispatch:
 
 permissions:
@@ -13,6 +14,7 @@ jobs:
   run:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+
     steps:
       - uses: actions/checkout@v4
 
@@ -37,9 +39,17 @@ jobs:
           CHANNEL_NAME: ${{ vars.CHANNEL_NAME }}
         run: python main.py
 
-      - name: Save posted list
+      - name: Save topic history
+        if: always()
         run: |
           git config user.name "bot"
           git config user.email "bot@users.noreply.github.com"
-          git add posted.json
-          git diff --cached --quiet || (git commit -m "update posted" && git push)
+
+          git add -A topic_history.json
+
+          if ! git diff --cached --quiet; then
+            git commit -m "Update topic history"
+            git push
+          else
+            echo "No history changes to save"
+          fi
