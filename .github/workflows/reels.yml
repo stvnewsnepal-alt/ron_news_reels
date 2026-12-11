@@ -1,20 +1,21 @@
-
-name: reels
+name: explainer
 
 on:
   schedule:
-    - cron: "15 1 * * *"    # Nepal 7:00 AM
-    - cron: "15 13 * * *"   # Nepal 7:00 PM
+    - cron: "15 3 * * *"    # nepal 9:00 AM
   workflow_dispatch:
+    inputs:
+      topic:
+        description: "Topic (khali rakhyo bhane topics.txt bata)"
+        required: false
 
 permissions:
   contents: write
 
 jobs:
   run:
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -25,19 +26,8 @@ jobs:
       - name: Install
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            ffmpeg \
-            fonts-noto-core \
-            fonts-dejavu-core \
-            libraqm1 \
-            libraqm-dev
-          fc-cache -f -v
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
           pip install requests edge-tts pillow
-
-      - name: Check Fonts
-        run: |
-          fc-match "DejaVu Sans"
-          fc-match "Noto Sans Devanagari"
 
       - name: Run
         env:
@@ -48,19 +38,14 @@ jobs:
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
           UPLOAD_PRIVACY: ${{ vars.UPLOAD_PRIVACY }}
           CHANNEL_NAME: ${{ vars.CHANNEL_NAME }}
+          HANDLE: ${{ vars.HANDLE }}
+          CATEGORY: ${{ vars.CATEGORY }}
+          TOPIC: ${{ github.event.inputs.topic }}
         run: python main.py
 
-      - name: Save topic history
-        if: always()
+      - name: Save posted list
         run: |
           git config user.name "bot"
           git config user.email "bot@users.noreply.github.com"
-
-          git add -A topic_history.json
-
-          if ! git diff --cached --quiet; then
-            git commit -m "Update topic history"
-            git push
-          else
-            echo "No history changes to save"
-          fi
+          git add posted.json
+          git diff --cached --quiet || (git commit -m "update posted" && git push)
