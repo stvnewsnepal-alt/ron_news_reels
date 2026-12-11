@@ -25,8 +25,19 @@ jobs:
       - name: Install
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg fonts-noto-core libraqm0
+          sudo apt-get install -y \
+            ffmpeg \
+            fonts-noto-core \
+            fonts-dejavu-core \
+            libraqm1 \
+            libraqm-dev
+          fc-cache -f -v
           pip install requests edge-tts pillow
+
+      - name: Check Fonts
+        run: |
+          fc-match "DejaVu Sans"
+          fc-match "Noto Sans Devanagari"
 
       - name: Run
         env:
