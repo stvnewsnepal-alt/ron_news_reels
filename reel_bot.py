@@ -1,6 +1,21 @@
 import os, json, math, asyncio, subprocess, glob, shutil
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
-from free_bot import TOPICS, now, morning, upload, CHANNEL   # free_bot.py repo मै रहनुपर्छ
+import datetime as dt
+from zoneinfo import ZoneInfo
+
+NPT = ZoneInfo("Asia/Kathmandu")
+TEST = os.getenv("TEST") == "true"
+CHANNEL = "Hamrai Khabar"
+TOPICS = [
+    "चिसो पेय र पेट", "धेरै चिनी र कलेजो", "चिनी र अग्न्याशय", "धेरै नुन र मिर्गौला",
+    "पानी कम पिउँदा", "धूमपान र फोक्सो", "मदिरा र कलेजो", "तारेको खाना र मुटु",
+    "निद्रा नपुग्दा दिमाग", "धेरै मोबाइल र आँखा", "बिहानको खाजा छोड्दा", "व्यायाम र मुटु",
+    "रातो मासु र आन्द्रा", "फाइबर र पाचन", "घाम र भिटामिन डी", "क्याल्सियम र हड्डी",
+    "तनाव र मुटु", "ठूलो आवाज र कान", "दाँत र गुलियो", "लामो समय बस्दा ढाड",
+    "जंक फुड र तौल", "हरियो सागपात र रगत", "प्रदूषण र फोक्सो", "हात धुने बानी",
+]
+now = dt.datetime.now(NPT)
+morning = now.hour < 14
 
 W, H, FPS = 720, 900, 20
 BG, BLUE, WHITE, GREY = (5,10,24), (125,128,255), (245,246,250), (120,126,145)
@@ -244,6 +259,28 @@ def render(data):
         subprocess.run(["ffmpeg","-y","-v","error","-i","voice.mp4","-stream_loop","-1","-i","music.mp3",
             "-filter_complex","[1:a]volume=0.08[m];[0:a][m]amix=inputs=2:duration=first:normalize=0[a]",
             "-map","0:v","-map","[a]","-c:v","copy","-c:a","aac","final.mp4"], check=True)
+
+def upload(path, data):
+    from google.oauth2.credentials import Credentials
+    from googleapiclient.discovery import build
+    from googleapiclient.http import MediaFileUpload
+    creds = Credentials(None, refresh_token=os.environ["YT_REFRESH_TOKEN"],
+        client_id=os.environ["YT_CLIENT_ID"], client_secret=os.environ["YT_CLIENT_SECRET"],
+        token_uri="https://oauth2.googleapis.com/token")
+    status = {"privacyStatus": "public", "selfDeclaredMadeForKids": False,
+              "containsSyntheticMedia": True}
+    target = now.replace(hour=8 if morning else 20, minute=0, second=0, microsecond=0)
+    if TEST:
+        status["privacyStatus"] = "private"
+    elif target > dt.datetime.now(NPT) + dt.timedelta(minutes=5):
+        status["privacyStatus"] = "private"
+        status["publishAt"] = target.astimezone(dt.timezone.utc).isoformat()
+    body = {"snippet": {"title": data["title"][:95], "description": data["full"],
+                        "categoryId": "27"}, "status": status}
+    r = build("youtube", "v3", credentials=creds).videos().insert(
+        part="snippet,status", body=body,
+        media_body=MediaFileUpload(path, resumable=True)).execute()
+    print("Uploaded: https://youtu.be/" + r["id"])
 
 def main():
     data = make_script()
