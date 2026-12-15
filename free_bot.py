@@ -33,7 +33,8 @@ def make_script():
 character यीमध्ये एक: {", ".join(COLORS)}
 JSON मात्र: {{"title": "७० अक्षरभित्र नेपाली शीर्षक", "description": "२-३ वाक्य",
 "hashtags": ["#..."], "scenes": [{{"character": "liver", "line": "१५ शब्दभित्र संवाद"}}]}}"""
-    r = genai.Client().models.generate_content(
+    client = genai.Client()
+    r = client.models.generate_content(
         model="gemini-3.8-flash", contents=prompt,
         config=types.GenerateContentConfig(response_mime_type="application/json"))
     data = json.loads(r.text)
